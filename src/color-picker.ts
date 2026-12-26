@@ -37,6 +37,7 @@ export function renderCanvasColorCircles(
 			}
 		});
 		circleButton.style.setProperty("--deck-swatch-rgb", preset.cssRgbVar);
+		circleButton.style.backgroundColor = `rgb(${preset.cssRgbVar})`;
 		circleButton.addEventListener("click", (event) => {
 			event.stopPropagation();
 			options.onSelect(preset.id);

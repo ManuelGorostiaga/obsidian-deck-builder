@@ -1,61 +1,126 @@
-import { Notice, setIcon, TextFileView, TFile, WorkspaceLeaf } from "obsidian";
-import { CardEditorModal } from "./card-modal";
+import { Menu, Notice, setIcon, TextFileView, TFile, WorkspaceLeaf } from "obsidian";
 import { renderDeckCard } from "./card-renderer";
 import { renderCanvasColorCircles } from "./color-picker";
 import { resolveCanvasColorRgb } from "./color-utils";
+import { DeckHistory } from "./deck-history";
 import {
-	addHorizontalLane,
-	addVerticalLane,
 	buildTypeGroupLanes,
 	collectDeckTypes,
-	createCardInLane,
+	computeRowLayoutMetrics,
+	createCardInCell,
 	deleteCard,
-	deleteHorizontalLane,
-	deleteVerticalLane,
 	duplicateCard,
 	findCard,
-	getDeckStats,
-	moveCard,
-	moveVerticalLane,
+	getCardsInCell,
+	getCellGroups,
+	getCellTitle,
+	getOrderedCards,
+	groupCardsInFirstCell,
+	moveCardsRelative,
 	parseDeckJson,
 	reassignCardTypeForGroupDrop,
-	reorderHorizontalLane,
 	serializeDeck,
+	setCellTitle,
 	setTypeColor,
+	spreadCardsRight,
 	updateCard
 } from "./deck-model";
+import { DECK_ICON_ID } from "./icons";
 import {
 	copyVaultImageNextToDeck,
 	extractImageFileFromDataTransfer,
 	extractVaultImageFromDataTransfer,
 	saveImageNextToDeck
 } from "./image-handler";
-import { DECK_ICON_ID } from "./icons";
 import {
 	CanvasColor,
+	CardEditableField,
+	CellGroup,
 	DECK_VIEW_TYPE,
 	DeckCard,
+	DeckCardPatch,
 	DeckData,
 	DeckGroupMode,
-	HorizontalLane,
+	RowLayoutMetrics,
 	TypeGroupLane,
-	TypeGroupMatchMode,
-	VerticalLane
+	TypeGroupMatchMode
 } from "./types";
 
 type ActivePopover = "view" | "types" | null;
 
-type DragPayload =
-	| { kind: "card"; cardId: string; sourceTypeKey: string | null }
-	| { kind: "lane"; rowId: string; laneId: string }
-	| { kind: "row"; rowId: string };
+interface EditingTarget {
+	cardId: string;
+	field: CardEditableField;
+}
+
+interface CellCoord {
+	row: number;
+	col: number;
+}
+
+interface DragCardPayload {
+	cardIds: string[];
+	anchorCardId: string;
+	sourceTypeKey: string | null;
+}
+
+const CARD_WIDTH = 220;
+const CARD_HEIGHT = 312;
+const CARD_COMPACT_HEIGHT = 44;
+const CELL_W = 248;
+const CELL_PAD_X = 14;
+const CELL_PAD_Y_FULL = 20;
+const CELL_PAD_Y_COMPACT = 12;
+const BASE_CELL_H_FULL = 352;
+const BASE_CELL_H_COMPACT = 68;
+const STACK_STEP_FULL = 34;
+const STACK_STEP_COMPACT = 26;
+const CELL_TITLE_OFFSET = 24;
+const TYPE_HEADER_HEIGHT = 36;
+const MIN_ZOOM = 0.35;
+const MAX_ZOOM = 1.6;
+const PAN_DRAG_THRESHOLD = 5;
+const GRID_CROSS_HALF = 5;
 
 export class DeckView extends TextFileView {
 	private deck: DeckData | null = null;
 	private loadError: string | null = null;
 	private activePopover: ActivePopover = null;
-	private dragPayload: DragPayload | null = null;
+	private selectedCardIds: Set<string> = new Set();
+	private editingTarget: EditingTarget | null = null;
+	private editingCellTitle: CellCoord | null = null;
+	private hoveredCellCoord: CellCoord | null = null;
+	private rowMetrics: RowLayoutMetrics | null = null;
+	private dragPayload: DragCardPayload | null = null;
 	private hoverPreviewEl: HTMLElement | null = null;
+	private history = new DeckHistory(100);
+
+	private panX = 32;
+	private panY = 32;
+	private zoom = 1;
+	private isSpaceDown = false;
+	private isPanning = false;
+	private didPanMove = false;
+	private panStartClientX = 0;
+	private panStartClientY = 0;
+	private panOriginX = 0;
+	private panOriginY = 0;
+
+	private isBoxSelecting = false;
+	private didBoxDrag = false;
+	private boxStartClientX = 0;
+	private boxStartClientY = 0;
+	private boxAdditive = false;
+	private boxBaseSelection: Set<string> = new Set();
+	private editActiveOnPointerDown = false;
+
+	private viewportEl: HTMLElement | null = null;
+	private rowLinesLayerEl: HTMLElement | null = null;
+	private worldEl: HTMLElement | null = null;
+	private hoverCellEl: HTMLElement | null = null;
+	private cellPencilBtnEl: HTMLButtonElement | null = null;
+	private selectionBoxEl: HTMLElement | null = null;
+	private resizeObserver: ResizeObserver | null = null;
 
 	constructor(leaf: WorkspaceLeaf) {
 		super(leaf);
@@ -91,15 +156,207 @@ export class DeckView extends TextFileView {
 			this.render();
 		});
 
+		this.registerDomEvent(document, "mousemove", (event: MouseEvent) => {
+			if (this.isPanning) {
+				const dx = event.clientX - this.panStartClientX;
+				const dy = event.clientY - this.panStartClientY;
+				if (!this.didPanMove && Math.hypot(dx, dy) > PAN_DRAG_THRESHOLD) {
+					this.didPanMove = true;
+					this.viewportEl?.addClass("is-panning");
+					this.hideHoverCell();
+					this.hideCellPencil();
+				}
+				if (this.didPanMove) {
+					this.panX = this.panOriginX + dx;
+					this.panY = this.panOriginY + dy;
+					this.updateCameraDom();
+				}
+				return;
+			}
+
+			if (this.isBoxSelecting && this.viewportEl && this.selectionBoxEl) {
+				const dx = event.clientX - this.boxStartClientX;
+				const dy = event.clientY - this.boxStartClientY;
+				if (!this.didBoxDrag && Math.hypot(dx, dy) > PAN_DRAG_THRESHOLD) {
+					this.didBoxDrag = true;
+					this.viewportEl.addClass("is-box-selecting");
+					this.hideHoverCell();
+					this.hideCellPencil();
+					this.editingTarget = null;
+					this.editingCellTitle = null;
+				}
+				if (this.didBoxDrag) {
+					this.updateSelectionBox(event.clientX, event.clientY);
+				}
+			}
+		});
+
+		this.registerDomEvent(document, "mouseup", (event: MouseEvent) => {
+			if (this.isPanning) {
+				this.isPanning = false;
+				this.didPanMove = false;
+				this.viewportEl?.removeClass("is-panning");
+				return;
+			}
+
+			if (!this.isBoxSelecting) {
+				return;
+			}
+
+			const wasDrag = this.didBoxDrag;
+			const hadActiveUi = this.editActiveOnPointerDown;
+
+			this.isBoxSelecting = false;
+			this.didBoxDrag = false;
+			this.editActiveOnPointerDown = false;
+			this.viewportEl?.removeClass("is-box-selecting");
+			this.selectionBoxEl?.removeClass("is-visible");
+
+			if (wasDrag) {
+				return;
+			}
+
+			if (hadActiveUi) {
+				this.selectedCardIds.clear();
+				this.editingTarget = null;
+				this.editingCellTitle = null;
+				this.render();
+				return;
+			}
+
+			if (this.deck && this.deck.view.groupBy === "layout") {
+				const cell = this.screenToCell(event.clientX, event.clientY);
+				this.createEmptyCardAtCell(cell.row, cell.col);
+			}
+		});
+
 		this.registerDomEvent(document, "keydown", (event: KeyboardEvent) => {
+			if (this.app.workspace.getActiveViewOfType(DeckView) !== this) {
+				return;
+			}
+			const keyLower = event.key.toLowerCase();
+			if (!this.isInputFocused(event.target)) {
+				const isUndo =
+					(event.ctrlKey || event.metaKey) &&
+					!event.altKey &&
+					!event.shiftKey &&
+					keyLower === "z";
+				if (isUndo) {
+					event.preventDefault();
+					event.stopPropagation();
+					this.undo();
+					return;
+				}
+				const isRedo =
+					(event.ctrlKey || event.metaKey) &&
+					!event.altKey &&
+					(keyLower === "y" || (event.shiftKey && keyLower === "z"));
+				if (isRedo) {
+					event.preventDefault();
+					event.stopPropagation();
+					this.redo();
+					return;
+				}
+				const isGroup =
+					!event.ctrlKey &&
+					!event.metaKey &&
+					!event.altKey &&
+					keyLower === "g";
+				if (
+					isGroup &&
+					this.editingTarget === null &&
+					this.editingCellTitle === null &&
+					this.deck &&
+					this.deck.view.groupBy === "layout" &&
+					this.selectedCardIds.size > 1
+				) {
+					event.preventDefault();
+					this.groupSelectedCards();
+					return;
+				}
+			}
+			if (event.code === "Space" && !this.isInputFocused(event.target)) {
+				this.isSpaceDown = true;
+				this.viewportEl?.addClass("is-space-ready");
+				this.hideHoverCell();
+				this.hideCellPencil();
+			}
 			if (event.key === "Escape" && this.activePopover !== null) {
 				this.activePopover = null;
 				this.render();
+				return;
 			}
+			if (
+				(event.key === "Escape" || event.key === "Enter") &&
+				this.editingTarget?.field === "image"
+			) {
+				event.preventDefault();
+				this.editingTarget = null;
+				this.render();
+				return;
+			}
+			if (
+				event.key === "Escape" &&
+				!this.isInputFocused(event.target) &&
+				this.selectedCardIds.size > 0
+			) {
+				this.selectedCardIds.clear();
+				this.render();
+				return;
+			}
+			const isDeleteShortcut =
+				event.key === "Delete" ||
+				((event.ctrlKey || event.metaKey) && event.key === "Backspace");
+			if (
+				isDeleteShortcut &&
+				!this.isInputFocused(event.target) &&
+				this.editingTarget === null &&
+				this.editingCellTitle === null &&
+				this.selectedCardIds.size > 0 &&
+				this.deck
+			) {
+				event.preventDefault();
+				const idsToDelete = Array.from(this.selectedCardIds).filter(
+					(id) => this.deck && Boolean(this.deck.cards[id])
+				);
+				for (const id of idsToDelete) {
+					deleteCard(this.deck, id);
+				}
+				this.selectedCardIds.clear();
+				this.commitChanges();
+			}
+		});
+
+		this.registerDomEvent(document, "keyup", (event: KeyboardEvent) => {
+			if (event.code === "Space") {
+				this.isSpaceDown = false;
+				this.viewportEl?.removeClass("is-space-ready");
+			}
+		});
+
+		this.registerDomEvent(window, "blur", () => {
+			this.isSpaceDown = false;
+			this.viewportEl?.removeClass("is-space-ready");
+		});
+
+		this.registerDomEvent(document, "paste", (event: ClipboardEvent) => {
+			if (this.app.workspace.getActiveViewOfType(DeckView) !== this) {
+				return;
+			}
+			if (!this.deck || !this.file || !event.clipboardData) {
+				return;
+			}
+			const imageFile = extractImageFileFromDataTransfer(event.clipboardData);
+			if (!imageFile) {
+				return;
+			}
+			event.preventDefault();
+			void this.handleClipboardImagePaste(imageFile);
 		});
 	}
 
 	async onClose(): Promise<void> {
+		this.disconnectResizeObserver();
 		this.hideHoverPreview();
 	}
 
@@ -110,13 +367,23 @@ export class DeckView extends TextFileView {
 		return serializeDeck(this.deck);
 	}
 
-	setViewData(data: string, _clear: boolean): void {
+	setViewData(data: string, clear: boolean): void {
 		this.hideHoverPreview();
+		this.editingTarget = null;
+		this.editingCellTitle = null;
+		this.selectedCardIds.clear();
 		try {
 			this.deck = parseDeckJson(data);
+			const snapshot = serializeDeck(this.deck);
+			if (clear) {
+				this.history.reset(snapshot);
+			} else {
+				this.history.record(snapshot);
+			}
 			this.loadError = null;
 		} catch (error) {
 			this.deck = null;
+			this.history.reset(null);
 			this.loadError = (error as Error).message;
 			this.render();
 			new Notice(`Deck file error: ${this.loadError}`);
@@ -126,24 +393,215 @@ export class DeckView extends TextFileView {
 	}
 
 	clear(): void {
+		this.disconnectResizeObserver();
 		this.hideHoverPreview();
 		this.deck = null;
+		this.history.reset(null);
 		this.loadError = null;
 		this.activePopover = null;
+		this.selectedCardIds.clear();
+		this.editingTarget = null;
+		this.editingCellTitle = null;
+		this.hoveredCellCoord = null;
+		this.rowMetrics = null;
 		this.dragPayload = null;
+		this.viewportEl = null;
+		this.rowLinesLayerEl = null;
+		this.worldEl = null;
+		this.hoverCellEl = null;
+		this.cellPencilBtnEl = null;
+		this.selectionBoxEl = null;
 		this.contentEl.empty();
 	}
 
 	toggleCompactView(): void {
 		const deck = this.requireDeck();
 		deck.view.compact = !deck.view.compact;
+		this.editingTarget = null;
+		this.editingCellTitle = null;
 		this.commitChanges();
 	}
 
 	toggleGroupByMode(): void {
 		const deck = this.requireDeck();
 		deck.view.groupBy = deck.view.groupBy === "layout" ? "type" : "layout";
+		this.editingTarget = null;
+		this.editingCellTitle = null;
 		this.commitChanges();
+	}
+
+	undo(): void {
+		if (!this.deck) {
+			return;
+		}
+		const previous = this.history.undo();
+		if (previous === null) {
+			return;
+		}
+		this.deck = parseDeckJson(previous);
+		this.editingTarget = null;
+		this.editingCellTitle = null;
+		this.requestSave();
+		this.render();
+	}
+
+	redo(): void {
+		if (!this.deck) {
+			return;
+		}
+		const next = this.history.redo();
+		if (next === null) {
+			return;
+		}
+		this.deck = parseDeckJson(next);
+		this.editingTarget = null;
+		this.editingCellTitle = null;
+		this.requestSave();
+		this.render();
+	}
+
+	private groupSelectedCards(): void {
+		const deck = this.requireDeck();
+		const ids = Array.from(this.selectedCardIds).filter((id) => Boolean(deck.cards[id]));
+		if (ids.length <= 1) {
+			return;
+		}
+		groupCardsInFirstCell(deck, ids);
+		this.selectedCardIds = new Set(ids);
+		this.editingTarget = null;
+		this.editingCellTitle = null;
+		this.commitChanges();
+	}
+
+	private spreadCardsFromCell(row: number, col: number, clickedCardId: string): void {
+		const deck = this.requireDeck();
+		const cellCards = getCardsInCell(deck, row, col);
+		const validSelected = Array.from(this.selectedCardIds).filter((id) =>
+			Boolean(deck.cards[id])
+		);
+		const useSelectedSubset =
+			this.selectedCardIds.has(clickedCardId) &&
+			validSelected.length > 1 &&
+			validSelected.every((id) => {
+				const candidate = deck.cards[id];
+				return candidate.row === row && candidate.col === col;
+			});
+		const targetIds = useSelectedSubset ? validSelected : cellCards.map((c) => c.id);
+		if (targetIds.length <= 1) {
+			return;
+		}
+		spreadCardsRight(deck, targetIds);
+		this.selectedCardIds = new Set(targetIds);
+		this.editingTarget = null;
+		this.editingCellTitle = null;
+		this.commitChanges();
+	}
+
+	private openCardContextMenu(event: MouseEvent, card: DeckCard): void {
+		event.preventDefault();
+		event.stopPropagation();
+		this.hideHoverPreview();
+
+		const deck = this.requireDeck();
+		if (!this.selectedCardIds.has(card.id)) {
+			this.selectedCardIds = new Set([card.id]);
+			this.worldEl?.querySelectorAll<HTMLElement>(".deck-card[data-card-id]").forEach((el) => {
+				const cardId = el.dataset.cardId;
+				el.toggleClass("is-selected", cardId === card.id);
+			});
+		}
+
+		const menu = new Menu();
+		let hasLayoutActions = false;
+
+		if (deck.view.groupBy === "layout") {
+			const selectedCards = getOrderedCards(deck).filter((candidate) =>
+				this.selectedCardIds.has(candidate.id)
+			);
+			const spansMultipleCells =
+				new Set(selectedCards.map((c) => `${c.row}:${c.col}`)).size > 1;
+			if (selectedCards.length > 1 && spansMultipleCells) {
+				hasLayoutActions = true;
+				menu.addItem((item) => {
+					item
+						.setTitle("Group")
+						.setIcon("layers")
+						.onClick(() => {
+							this.groupSelectedCards();
+						});
+				});
+			}
+
+			if (getCardsInCell(deck, card.row, card.col).length > 1) {
+				hasLayoutActions = true;
+				menu.addItem((item) => {
+					item
+						.setTitle("Spread")
+						.setIcon("move-horizontal")
+						.onClick(() => {
+							this.spreadCardsFromCell(card.row, card.col, card.id);
+						});
+				});
+			}
+		}
+
+		if (hasLayoutActions) {
+			menu.addSeparator();
+		}
+
+		const targetIds = getOrderedCards(deck)
+			.filter((candidate) => this.selectedCardIds.has(candidate.id))
+			.map((candidate) => candidate.id);
+		const actionIds = targetIds.length > 0 ? targetIds : [card.id];
+
+		menu.addItem((item) => {
+			item
+				.setTitle("Duplicate")
+				.setIcon("copy")
+				.onClick(() => {
+					const createdIds: string[] = [];
+					for (const id of actionIds) {
+						const copy = duplicateCard(deck, id);
+						createdIds.push(copy.id);
+					}
+					this.selectedCardIds = new Set(createdIds);
+					this.editingTarget = null;
+					this.commitChanges();
+				});
+		});
+
+		menu.addItem((item) => {
+			item
+				.setTitle(actionIds.length > 1 ? `Delete ${actionIds.length} cards` : "Delete")
+				.setIcon("trash-2")
+				.onClick(() => {
+					for (const id of actionIds) {
+						deleteCard(deck, id);
+						this.selectedCardIds.delete(id);
+						if (this.editingTarget?.cardId === id) {
+							this.editingTarget = null;
+						}
+					}
+					this.selectedCardIds.clear();
+					this.commitChanges();
+				});
+		});
+
+		menu.showAtMouseEvent(event);
+	}
+
+	private disconnectResizeObserver(): void {
+		if (this.resizeObserver) {
+			this.resizeObserver.disconnect();
+			this.resizeObserver = null;
+		}
+	}
+
+	private isInputFocused(target: EventTarget | null): boolean {
+		if (!(target instanceof HTMLElement)) {
+			return false;
+		}
+		return target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.isContentEditable;
 	}
 
 	private requireDeck(): DeckData {
@@ -160,17 +618,201 @@ export class DeckView extends TextFileView {
 		return this.file;
 	}
 
+	private requireRowMetrics(): RowLayoutMetrics {
+		if (!this.rowMetrics) {
+			throw new Error("Row layout metrics are not initialized");
+		}
+		return this.rowMetrics;
+	}
+
+	private getBaseCellHeight(): number {
+		return this.requireDeck().view.compact ? BASE_CELL_H_COMPACT : BASE_CELL_H_FULL;
+	}
+
+	private getCellPadY(): number {
+		return this.requireDeck().view.compact ? CELL_PAD_Y_COMPACT : CELL_PAD_Y_FULL;
+	}
+
+	private getCardHeight(): number {
+		return this.requireDeck().view.compact ? CARD_COMPACT_HEIGHT : CARD_HEIGHT;
+	}
+
+	private getStackStep(): number {
+		return this.requireDeck().view.compact ? STACK_STEP_COMPACT : STACK_STEP_FULL;
+	}
+
+	private isEditingTitleAt(row: number, col: number): boolean {
+		return (
+			this.editingCellTitle !== null &&
+			this.editingCellTitle.row === row &&
+			this.editingCellTitle.col === col
+		);
+	}
+
+	private hasCellTitleOrEditing(deck: DeckData, row: number, col: number): boolean {
+		return getCellTitle(deck, row, col).length > 0 || this.isEditingTitleAt(row, col);
+	}
+
+	private screenToWorld(clientX: number, clientY: number): { x: number; y: number } {
+		if (!this.viewportEl) {
+			throw new Error("Canvas viewport is not mounted");
+		}
+		const rect = this.viewportEl.getBoundingClientRect();
+		return {
+			x: (clientX - rect.left - this.panX) / this.zoom,
+			y: (clientY - rect.top - this.panY) / this.zoom
+		};
+	}
+
+	private screenToCell(clientX: number, clientY: number): CellCoord {
+		const world = this.screenToWorld(clientX, clientY);
+		return {
+			row: this.requireRowMetrics().worldYToRow(world.y),
+			col: Math.floor(world.x / CELL_W)
+		};
+	}
+
+	private updateCameraDom(): void {
+		if (!this.viewportEl || !this.worldEl || !this.deck) {
+			return;
+		}
+		this.rowLinesLayerEl?.style.setProperty("--deck-grid-col-step", `${CELL_W * this.zoom}px`);
+		this.rowLinesLayerEl?.style.setProperty(
+			"--deck-grid-offset-x",
+			`${this.panX - GRID_CROSS_HALF}px`
+		);
+		this.worldEl.style.transform = `translate(${this.panX}px, ${this.panY}px) scale(${this.zoom})`;
+		this.renderRowLines();
+	}
+
+	private renderRowLines(): void {
+		if (!this.rowLinesLayerEl || !this.viewportEl || !this.deck || !this.rowMetrics) {
+			return;
+		}
+		this.rowLinesLayerEl.empty();
+
+		const viewportHeight =
+			this.viewportEl.clientHeight > 0 ? this.viewportEl.clientHeight : window.innerHeight;
+		const worldTop = -this.panY / this.zoom;
+		const worldBottom = (viewportHeight - this.panY) / this.zoom;
+
+		if (this.deck.view.groupBy === "layout") {
+			const { startRow, endRow } = this.rowMetrics.getVisibleRowRange(worldTop, worldBottom);
+			for (let r = startRow; r <= endRow + 1; r += 1) {
+				const screenY = this.panY + this.rowMetrics.getRowTop(r) * this.zoom;
+				const line = this.rowLinesLayerEl.createDiv({ cls: "deck-grid-row-line" });
+				line.style.top = `${screenY - GRID_CROSS_HALF}px`;
+			}
+			return;
+		}
+
+		const baseCellH = this.getBaseCellHeight();
+		const startRow = Math.floor(worldTop / baseCellH);
+		const endRow = Math.floor(worldBottom / baseCellH);
+		for (let r = startRow; r <= endRow + 1; r += 1) {
+			const screenY = this.panY + r * baseCellH * this.zoom;
+			const line = this.rowLinesLayerEl.createDiv({ cls: "deck-grid-row-line" });
+			line.style.top = `${screenY - GRID_CROSS_HALF}px`;
+		}
+	}
+
+	private positionHoverCell(row: number, col: number, isDropPreview: boolean): void {
+		if (!this.hoverCellEl || !this.deck || !this.rowMetrics) {
+			return;
+		}
+		const padY = this.getCellPadY();
+		const cardH = this.getCardHeight();
+		const titleOffset = this.hasCellTitleOrEditing(this.deck, row, col) ? CELL_TITLE_OFFSET : 0;
+		this.hoverCellEl.style.left = `${col * CELL_W + CELL_PAD_X}px`;
+		this.hoverCellEl.style.top = `${this.rowMetrics.getRowTop(row) + padY + titleOffset}px`;
+		this.hoverCellEl.style.width = `${CARD_WIDTH}px`;
+		this.hoverCellEl.style.height = `${cardH}px`;
+		this.hoverCellEl.toggleClass("is-drop-preview", isDropPreview);
+		this.hoverCellEl.addClass("is-visible");
+	}
+
+	private hideHoverCell(): void {
+		if (!this.hoverCellEl) {
+			return;
+		}
+		this.hoverCellEl.removeClass("is-visible");
+		this.hoverCellEl.removeClass("is-drop-preview");
+	}
+
+	private positionCellPencil(row: number, col: number): void {
+		if (!this.cellPencilBtnEl || !this.rowMetrics) {
+			return;
+		}
+		this.hoveredCellCoord = { row, col };
+		this.cellPencilBtnEl.style.left = `${(col + 1) * CELL_W - 28}px`;
+		this.cellPencilBtnEl.style.top = `${this.rowMetrics.getRowTop(row) + 6}px`;
+		this.cellPencilBtnEl.addClass("is-visible");
+	}
+
+	private hideCellPencil(): void {
+		this.hoveredCellCoord = null;
+		if (!this.cellPencilBtnEl) {
+			return;
+		}
+		this.cellPencilBtnEl.removeClass("is-visible");
+	}
+
+	private updateSelectionBox(clientX: number, clientY: number): void {
+		if (!this.viewportEl || !this.selectionBoxEl || !this.worldEl) {
+			return;
+		}
+		const viewportRect = this.viewportEl.getBoundingClientRect();
+		const left = Math.min(this.boxStartClientX, clientX);
+		const right = Math.max(this.boxStartClientX, clientX);
+		const top = Math.min(this.boxStartClientY, clientY);
+		const bottom = Math.max(this.boxStartClientY, clientY);
+
+		this.selectionBoxEl.style.left = `${left - viewportRect.left}px`;
+		this.selectionBoxEl.style.top = `${top - viewportRect.top}px`;
+		this.selectionBoxEl.style.width = `${right - left}px`;
+		this.selectionBoxEl.style.height = `${bottom - top}px`;
+		this.selectionBoxEl.addClass("is-visible");
+
+		const nextSelection = this.boxAdditive ? new Set(this.boxBaseSelection) : new Set<string>();
+		const cardEls = this.worldEl.querySelectorAll<HTMLElement>(".deck-card[data-card-id]");
+		cardEls.forEach((cardEl) => {
+			const cardId = cardEl.dataset.cardId;
+			if (!cardId) {
+				return;
+			}
+			const cardRect = cardEl.getBoundingClientRect();
+			const intersects =
+				cardRect.left < right &&
+				cardRect.right > left &&
+				cardRect.top < bottom &&
+				cardRect.bottom > top;
+			if (intersects) {
+				nextSelection.add(cardId);
+			}
+			cardEl.toggleClass("is-selected", nextSelection.has(cardId));
+		});
+
+		this.selectedCardIds = nextSelection;
+	}
+
 	private commitChanges(): void {
+		if (this.deck) {
+			this.history.record(serializeDeck(this.deck));
+		}
 		this.requestSave();
 		this.render();
 	}
 
 	private render(): void {
+		this.disconnectResizeObserver();
 		this.hideHoverPreview();
-		const scrollContainer = this.contentEl.querySelector<HTMLElement>(".deck-board");
-		const savedScrollTop = scrollContainer ? scrollContainer.scrollTop : 0;
-		const savedScrollLeft = scrollContainer ? scrollContainer.scrollLeft : 0;
-
+		this.viewportEl = null;
+		this.rowLinesLayerEl = null;
+		this.worldEl = null;
+		this.hoverCellEl = null;
+		this.cellPencilBtnEl = null;
+		this.selectionBoxEl = null;
+		this.hoveredCellCoord = null;
 		this.contentEl.empty();
 
 		if (this.loadError !== null) {
@@ -187,77 +829,316 @@ export class DeckView extends TextFileView {
 		const deck = this.deck;
 		const deckFile = this.file;
 
-		this.renderToolbar(deck);
+		for (const cardId of Array.from(this.selectedCardIds)) {
+			if (!deck.cards[cardId]) {
+				this.selectedCardIds.delete(cardId);
+			}
+		}
+		if (this.editingTarget && !deck.cards[this.editingTarget.cardId]) {
+			this.editingTarget = null;
+		}
 
-		const boardEl = this.contentEl.createDiv({
-			cls: `deck-board${deck.view.compact ? " is-compact" : ""}`
+		this.rowMetrics = computeRowLayoutMetrics(deck, {
+			baseCellHeight: this.getBaseCellHeight(),
+			cardHeight: this.getCardHeight(),
+			padY: this.getCellPadY(),
+			stackStep: this.getStackStep(),
+			titleOffset: CELL_TITLE_OFFSET,
+			editingTitleCell: this.editingCellTitle
 		});
+
+		const viewportEl = this.contentEl.createDiv({
+			cls: [
+				"deck-canvas-viewport",
+				deck.view.compact ? "is-compact" : "",
+				this.isSpaceDown ? "is-space-ready" : "",
+				this.isPanning && this.didPanMove ? "is-panning" : ""
+			]
+				.filter(Boolean)
+				.join(" ")
+		});
+		this.viewportEl = viewportEl;
+
+		this.rowLinesLayerEl = viewportEl.createDiv({ cls: "deck-grid-row-lines" });
+
+		const worldEl = viewportEl.createDiv({ cls: "deck-canvas-world" });
+		this.worldEl = worldEl;
+
+		this.selectionBoxEl = viewportEl.createDiv({ cls: "deck-selection-box" });
+
+		const hoverCellEl = worldEl.createDiv({ cls: "deck-hover-cell" });
+		setIcon(hoverCellEl.createSpan({ cls: "deck-hover-cell-plus" }), "plus");
+		this.hoverCellEl = hoverCellEl;
+
+		const pencilBtn = worldEl.createEl("button", {
+			cls: "deck-cell-pencil-btn",
+			attr: {
+				type: "button",
+				"aria-label": "Edit cell title",
+				title: "Edit cell title"
+			}
+		});
+		setIcon(pencilBtn, "pencil");
+		pencilBtn.addEventListener("mousedown", (event) => {
+			event.stopPropagation();
+		});
+		pencilBtn.addEventListener("click", (event) => {
+			event.stopPropagation();
+			if (!this.hoveredCellCoord) {
+				return;
+			}
+			const { row, col } = this.hoveredCellCoord;
+			this.editingTarget = null;
+			this.editingCellTitle = { row, col };
+			this.hideHoverCell();
+			this.hideCellPencil();
+			this.render();
+		});
+		this.cellPencilBtnEl = pencilBtn;
+
+		this.bindViewportInteractions(viewportEl, deck);
+		this.renderFloatingControls(viewportEl, deck);
 
 		if (deck.view.groupBy === "layout") {
-			this.renderLayoutBoard(boardEl, deck, deckFile);
+			this.renderLayoutGroups(worldEl, deck, deckFile);
 		} else {
-			this.renderTypeGroupedBoard(boardEl, deck, deckFile);
+			this.renderTypeGroupedCanvas(worldEl, deck, deckFile);
 		}
 
-		boardEl.scrollTop = savedScrollTop;
-		boardEl.scrollLeft = savedScrollLeft;
+		this.updateCameraDom();
+
+		this.resizeObserver = new ResizeObserver(() => {
+			this.updateCameraDom();
+		});
+		this.resizeObserver.observe(viewportEl);
 	}
 
-	private renderToolbar(deck: DeckData): void {
-		const toolbar = this.contentEl.createDiv({ cls: "deck-toolbar" });
-		const leftGroup = toolbar.createDiv({ cls: "deck-toolbar-group" });
-		const rightGroup = toolbar.createDiv({ cls: "deck-toolbar-group" });
+	private bindViewportInteractions(viewportEl: HTMLElement, deck: DeckData): void {
+		viewportEl.addEventListener("mousedown", (event: MouseEvent) => {
+			const target = event.target as HTMLElement | null;
+			if (!target) {
+				return;
+			}
+			if (
+				target.closest(".deck-floating-controls") ||
+				target.closest(".deck-popover") ||
+				target.closest(".deck-cell-pencil-btn") ||
+				target.closest(".deck-cell-title-slot") ||
+				target.closest(".deck-cell-title-input")
+			) {
+				return;
+			}
 
-		const newCardBtn = leftGroup.createEl("button", {
-			cls: "deck-toolbar-btn is-primary",
-			attr: { type: "button" }
-		});
-		setIcon(newCardBtn.createSpan({ cls: "deck-btn-icon" }), "plus");
-		newCardBtn.createSpan({ text: "New Card" });
-		newCardBtn.addEventListener("click", () => {
-			this.openNewCardInFirstAvailableLane();
+			const insideCard = target.closest(".deck-card") !== null;
+			const insideTypeHeader = target.closest(".deck-type-column-header") !== null;
+
+			if (event.button === 1 || (event.button === 0 && this.isSpaceDown)) {
+				event.preventDefault();
+				this.isPanning = true;
+				this.didPanMove = false;
+				this.panStartClientX = event.clientX;
+				this.panStartClientY = event.clientY;
+				this.panOriginX = this.panX;
+				this.panOriginY = this.panY;
+				return;
+			}
+
+			if (event.button === 0 && !insideCard && !insideTypeHeader) {
+				this.isBoxSelecting = true;
+				this.didBoxDrag = false;
+				this.boxStartClientX = event.clientX;
+				this.boxStartClientY = event.clientY;
+				this.boxAdditive = event.shiftKey || event.ctrlKey || event.metaKey;
+				this.boxBaseSelection = new Set(this.selectedCardIds);
+				this.editActiveOnPointerDown =
+					this.editingTarget !== null ||
+					this.editingCellTitle !== null ||
+					this.activePopover !== null ||
+					this.selectedCardIds.size > 0;
+			}
 		});
 
-		const addRowBtn = leftGroup.createEl("button", {
-			cls: "deck-toolbar-btn",
-			attr: { type: "button" }
-		});
-		setIcon(addRowBtn.createSpan({ cls: "deck-btn-icon" }), "rows-2");
-		addRowBtn.createSpan({ text: "Add Row" });
-		addRowBtn.addEventListener("click", () => {
-			const current = this.requireDeck();
-			addHorizontalLane(current, `Row ${current.rows.length + 1}`);
-			current.view.groupBy = "layout";
-			this.commitChanges();
+		viewportEl.addEventListener("mousemove", (event: MouseEvent) => {
+			if (
+				deck.view.groupBy !== "layout" ||
+				this.isPanning ||
+				this.isBoxSelecting ||
+				this.isSpaceDown ||
+				this.dragPayload !== null
+			) {
+				this.hideHoverCell();
+				this.hideCellPencil();
+				return;
+			}
+
+			const target = event.target as HTMLElement | null;
+			if (
+				!target ||
+				target.closest(".deck-floating-controls") ||
+				target.closest(".deck-popover")
+			) {
+				this.hideHoverCell();
+				this.hideCellPencil();
+				return;
+			}
+
+			if (target.closest(".deck-cell-pencil-btn")) {
+				this.hideHoverCell();
+				return;
+			}
+
+			const cell = this.screenToCell(event.clientX, event.clientY);
+
+			if (this.editingCellTitle === null) {
+				this.positionCellPencil(cell.row, cell.col);
+			} else {
+				this.hideCellPencil();
+			}
+
+			if (
+				target.closest(".deck-card") ||
+				target.closest(".deck-stack") ||
+				target.closest(".deck-cell-title-label") ||
+				target.closest(".deck-cell-title-input")
+			) {
+				this.hideHoverCell();
+				return;
+			}
+
+			this.positionHoverCell(cell.row, cell.col, false);
 		});
 
-		const stats = getDeckStats(deck);
-		const statsEl = leftGroup.createDiv({ cls: "deck-stats-pill" });
-		statsEl.createSpan({
-			text: `${stats.cardCount} ${stats.cardCount === 1 ? "card" : "cards"}`
+		viewportEl.addEventListener("mouseleave", () => {
+			this.hideHoverCell();
+			this.hideCellPencil();
 		});
-		if (stats.valuedCardCount > 0) {
-			statsEl.createSpan({ cls: "deck-stats-sep", text: "·" });
-			statsEl.createSpan({ text: `Total: ${stats.totalValue}` });
-		}
 
-		const compactBtn = rightGroup.createEl("button", {
-			cls: `deck-toolbar-btn${deck.view.compact ? " is-active" : ""}`,
+		viewportEl.addEventListener(
+			"wheel",
+			(event: WheelEvent) => {
+				const target = event.target as HTMLElement | null;
+				if (!event.ctrlKey && !event.metaKey && target) {
+					const scrollableDesc = target.closest<HTMLElement>(".deck-tcg-description");
+					if (scrollableDesc && scrollableDesc.scrollHeight > scrollableDesc.clientHeight) {
+						return;
+					}
+					const scrollableTypes = target.closest<HTMLElement>(".deck-types-list");
+					if (scrollableTypes && scrollableTypes.scrollHeight > scrollableTypes.clientHeight) {
+						return;
+					}
+				}
+
+				event.preventDefault();
+
+				if (event.ctrlKey || event.metaKey) {
+					const rect = viewportEl.getBoundingClientRect();
+					const cursorX = event.clientX - rect.left;
+					const cursorY = event.clientY - rect.top;
+					const worldX = (cursorX - this.panX) / this.zoom;
+					const worldY = (cursorY - this.panY) / this.zoom;
+					const factor = Math.exp(-event.deltaY * 0.0015);
+					const nextZoom = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, this.zoom * factor));
+					this.zoom = nextZoom;
+					this.panX = cursorX - worldX * nextZoom;
+					this.panY = cursorY - worldY * nextZoom;
+				} else {
+					this.panX -= event.deltaX;
+					this.panY -= event.deltaY;
+				}
+
+				this.updateCameraDom();
+			},
+			{ passive: false }
+		);
+
+		viewportEl.addEventListener("dragover", (event: DragEvent) => {
+			if (deck.view.groupBy !== "layout") {
+				return;
+			}
+			const target = event.target as HTMLElement | null;
+			if (target?.closest(".deck-floating-controls") || target?.closest(".deck-popover")) {
+				return;
+			}
+
+			if (this.dragPayload !== null) {
+				event.preventDefault();
+				const cell = this.screenToCell(event.clientX, event.clientY);
+				this.positionHoverCell(cell.row, cell.col, true);
+				return;
+			}
+
+			if (!event.dataTransfer) {
+				return;
+			}
+			const types = Array.from(event.dataTransfer.types);
+			if (types.includes("Files") || types.includes("text/plain")) {
+				event.preventDefault();
+				const cell = this.screenToCell(event.clientX, event.clientY);
+				this.positionHoverCell(cell.row, cell.col, true);
+			}
+		});
+
+		viewportEl.addEventListener("dragleave", (event: DragEvent) => {
+			if (event.relatedTarget instanceof Node && viewportEl.contains(event.relatedTarget)) {
+				return;
+			}
+			this.hideHoverCell();
+		});
+
+		viewportEl.addEventListener("drop", (event: DragEvent) => {
+			this.hideHoverCell();
+			if (deck.view.groupBy !== "layout") {
+				return;
+			}
+			const target = event.target as HTMLElement | null;
+			if (target?.closest(".deck-floating-controls") || target?.closest(".deck-popover")) {
+				return;
+			}
+
+			if (this.dragPayload !== null) {
+				event.preventDefault();
+				const { cardIds, anchorCardId } = this.dragPayload;
+				this.dragPayload = null;
+				const cell = this.screenToCell(event.clientX, event.clientY);
+				moveCardsRelative(deck, cardIds, anchorCardId, cell.row, cell.col);
+				this.selectedCardIds = new Set(cardIds);
+				this.commitChanges();
+				return;
+			}
+
+			if (!event.dataTransfer) {
+				return;
+			}
+			event.preventDefault();
+			const cell = this.screenToCell(event.clientX, event.clientY);
+			void this.handleImageDropOnEmptyCanvas(cell.row, cell.col, event.dataTransfer);
+		});
+	}
+
+	private renderFloatingControls(viewportEl: HTMLElement, deck: DeckData): void {
+		const controls = viewportEl.createDiv({ cls: "deck-floating-controls" });
+		controls.addEventListener("mousedown", (event) => event.stopPropagation());
+
+		const compactBtn = controls.createEl("button", {
+			cls: `deck-floating-btn${deck.view.compact ? " is-active" : ""}`,
 			attr: {
 				type: "button",
 				"aria-pressed": String(deck.view.compact),
 				title: "Toggle compact card view"
 			}
 		});
-		setIcon(compactBtn.createSpan({ cls: "deck-btn-icon" }), deck.view.compact ? "rows-3" : "layout-grid");
+		setIcon(
+			compactBtn.createSpan({ cls: "deck-btn-icon" }),
+			deck.view.compact ? "rows-3" : "layout-grid"
+		);
 		compactBtn.createSpan({ text: "Compact" });
 		compactBtn.addEventListener("click", () => {
 			this.toggleCompactView();
 		});
 
-		const viewAnchor = rightGroup.createDiv({ cls: "deck-popover-anchor" });
+		const viewAnchor = controls.createDiv({ cls: "deck-popover-anchor" });
 		const viewBtn = viewAnchor.createEl("button", {
-			cls: `deck-toolbar-btn deck-popover-trigger${this.activePopover === "view" ? " is-active" : ""}`,
+			cls: `deck-floating-btn deck-popover-trigger${this.activePopover === "view" ? " is-active" : ""}`,
 			attr: { type: "button" }
 		});
 		setIcon(viewBtn.createSpan({ cls: "deck-btn-icon" }), "sliders-horizontal");
@@ -276,14 +1157,14 @@ export class DeckView extends TextFileView {
 		}
 
 		const typeSummaries = collectDeckTypes(deck);
-		const typesAnchor = rightGroup.createDiv({ cls: "deck-popover-anchor" });
+		const typesAnchor = controls.createDiv({ cls: "deck-popover-anchor" });
 		const typesBtn = typesAnchor.createEl("button", {
-			cls: `deck-toolbar-btn deck-popover-trigger${this.activePopover === "types" ? " is-active" : ""}`,
+			cls: `deck-floating-btn deck-popover-trigger${this.activePopover === "types" ? " is-active" : ""}`,
 			attr: { type: "button" }
 		});
 		setIcon(typesBtn.createSpan({ cls: "deck-btn-icon" }), "palette");
 		typesBtn.createSpan({ text: "Types" });
-		typesBtn.createSpan({ cls: "deck-toolbar-badge", text: String(typeSummaries.length) });
+		typesBtn.createSpan({ cls: "deck-floating-badge", text: String(typeSummaries.length) });
 		typesBtn.addEventListener("click", (event) => {
 			event.stopPropagation();
 			this.activePopover = this.activePopover === "types" ? null : "types";
@@ -314,6 +1195,8 @@ export class DeckView extends TextFileView {
 			}
 			item.addEventListener("click", () => {
 				deck.view.groupBy = mode;
+				this.editingTarget = null;
+				this.editingCellTitle = null;
 				this.commitChanges();
 			});
 		};
@@ -361,6 +1244,8 @@ export class DeckView extends TextFileView {
 			}
 			item.addEventListener("click", () => {
 				deck.view.compact = compact;
+				this.editingTarget = null;
+				this.editingCellTitle = null;
 				this.commitChanges();
 			});
 		};
@@ -375,10 +1260,6 @@ export class DeckView extends TextFileView {
 
 		const header = popover.createDiv({ cls: "deck-popover-header" });
 		header.createSpan({ cls: "deck-popover-title", text: "Card Types" });
-		header.createSpan({
-			cls: "deck-popover-subtitle",
-			text: "First colored type sets card color"
-		});
 
 		const list = popover.createDiv({ cls: "deck-types-list" });
 		const summaries = collectDeckTypes(deck);
@@ -413,477 +1294,391 @@ export class DeckView extends TextFileView {
 		}
 	}
 
-	private renderLayoutBoard(
-		boardEl: HTMLElement,
+	private renderCellTitleSlot(
+		worldEl: HTMLElement,
+		deck: DeckData,
+		row: number,
+		col: number,
+		title: string
+	): void {
+		const rowMetrics = this.requireRowMetrics();
+		const isEditing = this.isEditingTitleAt(row, col);
+		const slotEl = worldEl.createDiv({
+			cls: "deck-cell-title-slot",
+			attr: {
+				"data-row": String(row),
+				"data-col": String(col)
+			}
+		});
+		slotEl.style.left = `${col * CELL_W + CELL_PAD_X}px`;
+		slotEl.style.top = `${rowMetrics.getRowTop(row) + (deck.view.compact ? 6 : 8)}px`;
+		slotEl.style.width = `${CARD_WIDTH - 24}px`;
+
+		if (isEditing) {
+			const input = slotEl.createEl("input", {
+				cls: "deck-cell-title-input",
+				attr: {
+					type: "text",
+					placeholder: "Cell title"
+				}
+			});
+			input.value = title;
+
+			let finished = false;
+			const commit = (): void => {
+				if (finished) {
+					return;
+				}
+				finished = true;
+				setCellTitle(deck, row, col, input.value);
+				this.editingCellTitle = null;
+				this.commitChanges();
+			};
+			const cancel = (): void => {
+				if (finished) {
+					return;
+				}
+				finished = true;
+				this.editingCellTitle = null;
+				this.render();
+			};
+
+			input.addEventListener("mousedown", (event) => event.stopPropagation());
+			input.addEventListener("click", (event) => event.stopPropagation());
+			input.addEventListener("keydown", (event) => {
+				event.stopPropagation();
+				if (event.key === "Enter") {
+					event.preventDefault();
+					commit();
+				} else if (event.key === "Escape") {
+					event.preventDefault();
+					cancel();
+				}
+			});
+			input.addEventListener("blur", () => {
+				commit();
+			});
+
+			window.setTimeout(() => {
+				input.focus();
+				const len = input.value.length;
+				input.setSelectionRange(len, len);
+			}, 0);
+			return;
+		}
+
+		const labelEl = slotEl.createDiv({
+			cls: "deck-cell-title-label",
+			text: title
+		});
+		labelEl.addEventListener("mousedown", (event) => event.stopPropagation());
+		labelEl.addEventListener("click", (event) => {
+			event.stopPropagation();
+			this.editingTarget = null;
+			this.editingCellTitle = { row, col };
+			this.hideHoverCell();
+			this.hideCellPencil();
+			this.render();
+		});
+	}
+
+	private renderLayoutGroups(
+		worldEl: HTMLElement,
 		deck: DeckData,
 		deckFile: TFile
 	): void {
-		const rowsContainer = boardEl.createDiv({ cls: "deck-rows" });
+		const groups = getCellGroups(deck);
+		const rowMetrics = this.requireRowMetrics();
+		const padY = this.getCellPadY();
+		const cardH = this.getCardHeight();
+		const stackStep = this.getStackStep();
 
-		if (deck.rows.length === 0) {
-			const empty = rowsContainer.createDiv({ cls: "deck-empty-board" });
-			empty.createEl("p", { text: "This deck has no horizontal lanes yet." });
-			const btn = empty.createEl("button", {
-				cls: "mod-cta",
-				text: "Add Horizontal Lane",
-				attr: { type: "button" }
+		let editingRendered = false;
+
+		for (const group of groups) {
+			const isEditing = this.isEditingTitleAt(group.row, group.col);
+			if (isEditing) {
+				editingRendered = true;
+			}
+			const hasTitle = group.title.length > 0 || isEditing;
+			if (hasTitle) {
+				this.renderCellTitleSlot(worldEl, deck, group.row, group.col, group.title);
+			}
+
+			if (group.cards.length === 0) {
+				continue;
+			}
+
+			const stackEl = worldEl.createDiv({
+				cls: "deck-stack",
+				attr: {
+					"data-row": String(group.row),
+					"data-col": String(group.col)
+				}
 			});
-			btn.addEventListener("click", () => {
-				addHorizontalLane(deck, "Main Deck");
-				this.commitChanges();
+			stackEl.style.left = `${group.col * CELL_W + CELL_PAD_X}px`;
+			stackEl.style.top = `${rowMetrics.getRowTop(group.row) + padY + (hasTitle ? CELL_TITLE_OFFSET : 0)}px`;
+			stackEl.style.width = `${CARD_WIDTH}px`;
+			stackEl.style.height = `${cardH + (group.cards.length - 1) * stackStep}px`;
+
+			group.cards.forEach((card, index) => {
+				const cardEl = this.renderBoardCard(stackEl, deck, deckFile, card, null);
+				cardEl.style.top = `${index * stackStep}px`;
+				cardEl.style.zIndex = String(index + 1);
 			});
-			return;
+
+			this.bindStackDropTarget(stackEl, deck, group, stackStep);
 		}
 
-		deck.rows.forEach((row, rowIndex) => {
-			this.renderHorizontalLane(rowsContainer, deck, deckFile, row, rowIndex);
-		});
-
-		const addRowFooter = rowsContainer.createEl("button", {
-			cls: "deck-add-row-banner",
-			attr: { type: "button" }
-		});
-		setIcon(addRowFooter.createSpan({ cls: "deck-btn-icon" }), "plus");
-		addRowFooter.createSpan({ text: "Add horizontal lane" });
-		addRowFooter.addEventListener("click", () => {
-			addHorizontalLane(deck, `Row ${deck.rows.length + 1}`);
-			this.commitChanges();
-		});
+		if (this.editingCellTitle !== null && !editingRendered) {
+			this.renderCellTitleSlot(
+				worldEl,
+				deck,
+				this.editingCellTitle.row,
+				this.editingCellTitle.col,
+				""
+			);
+		}
 	}
 
-	private renderHorizontalLane(
-		parent: HTMLElement,
+	private bindStackDropTarget(
+		stackEl: HTMLElement,
 		deck: DeckData,
-		deckFile: TFile,
-		row: HorizontalLane,
-		rowIndex: number
+		group: CellGroup,
+		stackStep: number
 	): void {
-		const rowEl = parent.createDiv({
-			cls: `deck-row${row.collapsed ? " is-collapsed" : ""}`,
-			attr: { "data-row-id": row.id }
-		});
-
-		const rowHeader = rowEl.createDiv({ cls: "deck-row-header" });
-
-		const dragHandle = rowHeader.createSpan({
-			cls: "deck-drag-handle",
-			attr: { draggable: "true", title: "Drag to reorder horizontal lane" }
-		});
-		setIcon(dragHandle, "grip-vertical");
-		dragHandle.addEventListener("dragstart", (event) => {
-			this.dragPayload = { kind: "row", rowId: row.id };
-			rowEl.addClass("is-dragging");
-			event.dataTransfer?.setData("text/plain", row.id);
-			if (event.dataTransfer) {
-				event.dataTransfer.effectAllowed = "move";
+		stackEl.addEventListener("dragover", (event: DragEvent) => {
+			if (this.dragPayload === null) {
+				return;
 			}
+			event.preventDefault();
+			event.stopPropagation();
+			this.hideHoverCell();
+			stackEl.addClass("is-stack-drop-target");
 		});
-		dragHandle.addEventListener("dragend", () => {
+
+		stackEl.addEventListener("dragleave", (event: DragEvent) => {
+			if (event.relatedTarget instanceof Node && stackEl.contains(event.relatedTarget)) {
+				return;
+			}
+			stackEl.removeClass("is-stack-drop-target");
+		});
+
+		stackEl.addEventListener("drop", (event: DragEvent) => {
+			if (this.dragPayload === null) {
+				return;
+			}
+			event.preventDefault();
+			event.stopPropagation();
+			stackEl.removeClass("is-stack-drop-target");
+			this.hideHoverCell();
+
+			const { cardIds, anchorCardId } = this.dragPayload;
 			this.dragPayload = null;
-			this.clearDropMarkers();
-			rowEl.removeClass("is-dragging");
-		});
+			const rect = stackEl.getBoundingClientRect();
+			const localY = (event.clientY - rect.top) / this.zoom;
+			const insertIndex = Math.max(0, Math.min(group.cards.length, Math.floor(localY / stackStep) + 1));
 
-		const collapseBtn = rowHeader.createEl("button", {
-			cls: "deck-icon-btn",
-			attr: {
-				type: "button",
-				"aria-label": row.collapsed ? "Expand row" : "Collapse row"
-			}
-		});
-		setIcon(collapseBtn, row.collapsed ? "chevron-right" : "chevron-down");
-		collapseBtn.addEventListener("click", () => {
-			row.collapsed = !row.collapsed;
-			this.commitChanges();
-		});
-
-		const titleInput = rowHeader.createEl("input", {
-			cls: "deck-row-title-input",
-			attr: {
-				type: "text",
-				placeholder: "Untitled horizontal lane"
-			}
-		});
-		titleInput.value = row.title;
-		titleInput.addEventListener("change", () => {
-			row.title = titleInput.value.trim();
-			this.requestSave();
-		});
-		titleInput.addEventListener("keydown", (event) => {
-			if (event.key === "Enter") {
-				titleInput.blur();
-			}
-		});
-
-		const rowCardCount = row.lanes.reduce((sum, lane) => sum + lane.cardIds.length, 0);
-		rowHeader.createSpan({
-			cls: "deck-count-pill",
-			text: `${rowCardCount} ${rowCardCount === 1 ? "card" : "cards"}`
-		});
-
-		const rowActions = rowHeader.createDiv({ cls: "deck-row-actions" });
-
-		const addLaneBtn = rowActions.createEl("button", {
-			cls: "deck-subtle-btn",
-			attr: { type: "button", title: "Add vertical lane to this row" }
-		});
-		setIcon(addLaneBtn.createSpan({ cls: "deck-btn-icon" }), "columns-2");
-		addLaneBtn.createSpan({ text: "Add Lane" });
-		addLaneBtn.addEventListener("click", () => {
-			addVerticalLane(deck, row.id, `Lane ${row.lanes.length + 1}`);
-			row.collapsed = false;
-			this.commitChanges();
-		});
-
-		const deleteRowBtn = rowActions.createEl("button", {
-			cls: "deck-icon-btn is-danger",
-			attr: { type: "button", title: "Delete horizontal lane" }
-		});
-		setIcon(deleteRowBtn, "trash-2");
-		deleteRowBtn.addEventListener("click", () => {
-			deleteHorizontalLane(deck, row.id);
-			this.commitChanges();
-		});
-
-		rowEl.addEventListener("dragover", (event) => {
-			if (this.dragPayload?.kind !== "row" || this.dragPayload.rowId === row.id) {
-				return;
-			}
-			event.preventDefault();
-			const rect = rowEl.getBoundingClientRect();
-			const placeBefore = event.clientY < rect.top + rect.height / 2;
-			rowEl.toggleClass("is-row-drop-before", placeBefore);
-			rowEl.toggleClass("is-row-drop-after", !placeBefore);
-		});
-
-		rowEl.addEventListener("dragleave", () => {
-			rowEl.removeClass("is-row-drop-before");
-			rowEl.removeClass("is-row-drop-after");
-		});
-
-		rowEl.addEventListener("drop", (event) => {
-			if (this.dragPayload?.kind !== "row") {
-				return;
-			}
-			event.preventDefault();
-			const rect = rowEl.getBoundingClientRect();
-			const placeBefore = event.clientY < rect.top + rect.height / 2;
-			const targetIndex = placeBefore ? rowIndex : rowIndex + 1;
-			const sourceRowId = this.dragPayload.rowId;
-			this.dragPayload = null;
-			this.clearDropMarkers();
-			reorderHorizontalLane(deck, sourceRowId, targetIndex);
-			this.commitChanges();
-		});
-
-		if (row.collapsed) {
-			return;
-		}
-
-		const lanesTrack = rowEl.createDiv({ cls: "deck-lanes-track" });
-
-		lanesTrack.addEventListener("dragover", (event) => {
-			if (this.dragPayload?.kind !== "lane") {
-				return;
-			}
-			event.preventDefault();
-			lanesTrack.addClass("is-lane-track-drop");
-		});
-
-		lanesTrack.addEventListener("dragleave", (event) => {
-			if (event.relatedTarget instanceof Node && lanesTrack.contains(event.relatedTarget)) {
-				return;
-			}
-			lanesTrack.removeClass("is-lane-track-drop");
-		});
-
-		lanesTrack.addEventListener("drop", (event) => {
-			if (this.dragPayload?.kind !== "lane") {
-				return;
-			}
-			if ((event.target as HTMLElement | null)?.closest(".deck-lane")) {
-				return;
-			}
-			event.preventDefault();
-			const payload = this.dragPayload;
-			this.dragPayload = null;
-			this.clearDropMarkers();
-			moveVerticalLane(deck, payload.rowId, payload.laneId, row.id, row.lanes.length);
-			this.commitChanges();
-		});
-
-		row.lanes.forEach((lane, laneIndex) => {
-			this.renderVerticalLane(lanesTrack, deck, deckFile, row, lane, laneIndex);
-		});
-
-		const addLaneGhost = lanesTrack.createEl("button", {
-			cls: "deck-add-lane-ghost",
-			attr: { type: "button", title: "Add vertical lane" }
-		});
-		setIcon(addLaneGhost.createSpan({ cls: "deck-btn-icon" }), "plus");
-		addLaneGhost.createSpan({ text: "Lane" });
-		addLaneGhost.addEventListener("click", () => {
-			addVerticalLane(deck, row.id, `Lane ${row.lanes.length + 1}`);
+			moveCardsRelative(deck, cardIds, anchorCardId, group.row, group.col, insertIndex);
+			this.selectedCardIds = new Set(cardIds);
 			this.commitChanges();
 		});
 	}
 
-	private renderVerticalLane(
-		parent: HTMLElement,
-		deck: DeckData,
-		deckFile: TFile,
-		row: HorizontalLane,
-		lane: VerticalLane,
-		laneIndex: number
-	): void {
-		const laneEl = parent.createDiv({
-			cls: "deck-lane",
-			attr: {
-				"data-row-id": row.id,
-				"data-lane-id": lane.id
-			}
-		});
-
-		const header = laneEl.createDiv({ cls: "deck-lane-header" });
-
-		const dragHandle = header.createSpan({
-			cls: "deck-drag-handle",
-			attr: { draggable: "true", title: "Drag to move vertical lane" }
-		});
-		setIcon(dragHandle, "grip-vertical");
-		dragHandle.addEventListener("dragstart", (event) => {
-			event.stopPropagation();
-			this.dragPayload = { kind: "lane", rowId: row.id, laneId: lane.id };
-			laneEl.addClass("is-dragging");
-			event.dataTransfer?.setData("text/plain", lane.id);
-			if (event.dataTransfer) {
-				event.dataTransfer.effectAllowed = "move";
-			}
-		});
-		dragHandle.addEventListener("dragend", () => {
-			this.dragPayload = null;
-			this.clearDropMarkers();
-			laneEl.removeClass("is-dragging");
-		});
-
-		const titleInput = header.createEl("input", {
-			cls: "deck-lane-title-input",
-			attr: {
-				type: "text",
-				placeholder: "Untitled lane"
-			}
-		});
-		titleInput.value = lane.title;
-		titleInput.addEventListener("change", () => {
-			lane.title = titleInput.value.trim();
-			this.requestSave();
-		});
-		titleInput.addEventListener("keydown", (event) => {
-			if (event.key === "Enter") {
-				titleInput.blur();
-			}
-		});
-
-		header.createSpan({ cls: "deck-count-pill", text: String(lane.cardIds.length) });
-
-		const addCardBtn = header.createEl("button", {
-			cls: "deck-icon-btn",
-			attr: { type: "button", title: "Add card to this lane" }
-		});
-		setIcon(addCardBtn, "plus");
-		addCardBtn.addEventListener("click", () => {
-			this.openNewCardModal(row.id, lane.id);
-		});
-
-		const deleteLaneBtn = header.createEl("button", {
-			cls: "deck-icon-btn is-danger",
-			attr: { type: "button", title: "Delete vertical lane" }
-		});
-		setIcon(deleteLaneBtn, "x");
-		deleteLaneBtn.addEventListener("click", () => {
-			deleteVerticalLane(deck, row.id, lane.id);
-			this.commitChanges();
-		});
-
-		laneEl.addEventListener("dragover", (event) => {
-			if (this.dragPayload?.kind !== "lane" || this.dragPayload.laneId === lane.id) {
-				return;
-			}
-			event.preventDefault();
-			event.stopPropagation();
-			const rect = laneEl.getBoundingClientRect();
-			const placeBefore = event.clientX < rect.left + rect.width / 2;
-			laneEl.toggleClass("is-lane-drop-before", placeBefore);
-			laneEl.toggleClass("is-lane-drop-after", !placeBefore);
-		});
-
-		laneEl.addEventListener("dragleave", (event) => {
-			if (event.relatedTarget instanceof Node && laneEl.contains(event.relatedTarget)) {
-				return;
-			}
-			laneEl.removeClass("is-lane-drop-before");
-			laneEl.removeClass("is-lane-drop-after");
-		});
-
-		laneEl.addEventListener("drop", (event) => {
-			if (this.dragPayload?.kind !== "lane") {
-				return;
-			}
-			event.preventDefault();
-			event.stopPropagation();
-			const rect = laneEl.getBoundingClientRect();
-			const placeBefore = event.clientX < rect.left + rect.width / 2;
-			const targetIndex = placeBefore ? laneIndex : laneIndex + 1;
-			const payload = this.dragPayload;
-			this.dragPayload = null;
-			this.clearDropMarkers();
-			moveVerticalLane(deck, payload.rowId, payload.laneId, row.id, targetIndex);
-			this.commitChanges();
-		});
-
-		const cardsContainer = laneEl.createDiv({ cls: "deck-lane-cards" });
-
-		for (const cardId of lane.cardIds) {
-			const card = findCard(deck, cardId);
-			this.renderDraggableCardSlot(cardsContainer, deck, deckFile, card, null);
-		}
-
-		this.bindCardDropZone(cardsContainer, deck, row.id, lane.id);
-
-		const footerBtn = laneEl.createEl("button", {
-			cls: "deck-lane-add-card-btn",
-			attr: { type: "button" }
-		});
-		setIcon(footerBtn.createSpan({ cls: "deck-btn-icon" }), "plus");
-		footerBtn.createSpan({ text: "Add card" });
-		footerBtn.addEventListener("click", () => {
-			this.openNewCardModal(row.id, lane.id);
-		});
-	}
-
-	private renderTypeGroupedBoard(
-		boardEl: HTMLElement,
+	private renderTypeGroupedCanvas(
+		worldEl: HTMLElement,
 		deck: DeckData,
 		deckFile: TFile
 	): void {
 		const typeLanes = buildTypeGroupLanes(deck);
-		const track = boardEl.createDiv({ cls: "deck-type-lanes-track" });
+		const padY = this.getCellPadY();
+		const cardH = this.getCardHeight();
+		const stackStep = this.getStackStep();
 
-		if (typeLanes.length === 0) {
-			const empty = track.createDiv({ cls: "deck-empty-board" });
-			empty.createEl("p", { text: "No cards in this deck yet." });
-			const btn = empty.createEl("button", {
-				cls: "mod-cta",
-				text: "Create First Card",
-				attr: { type: "button" }
-			});
-			btn.addEventListener("click", () => {
-				this.openNewCardInFirstAvailableLane();
-			});
-			return;
-		}
-
-		for (const groupLane of typeLanes) {
-			this.renderTypeGroupLane(track, deck, deckFile, groupLane);
-		}
+		typeLanes.forEach((groupLane, colIndex) => {
+			this.renderTypeGroupColumn(worldEl, deck, deckFile, groupLane, colIndex, padY, cardH, stackStep);
+		});
 	}
 
-	private renderTypeGroupLane(
-		parent: HTMLElement,
+	private renderTypeGroupColumn(
+		worldEl: HTMLElement,
 		deck: DeckData,
 		deckFile: TFile,
-		groupLane: TypeGroupLane
+		groupLane: TypeGroupLane,
+		colIndex: number,
+		padY: number,
+		cardH: number,
+		stackStep: number
 	): void {
-		const laneEl = parent.createDiv({
-			cls: "deck-lane is-type-group-lane",
+		const colEl = worldEl.createDiv({
+			cls: "deck-type-column",
 			attr: { "data-type-key": groupLane.key }
 		});
+		colEl.style.left = `${colIndex * CELL_W + CELL_PAD_X}px`;
+		colEl.style.top = `${padY}px`;
+		colEl.style.width = `${CARD_WIDTH}px`;
 
-		if (groupLane.color !== null) {
-			laneEl.addClass("has-type-color");
-			laneEl.style.setProperty("--deck-lane-color", resolveCanvasColorRgb(groupLane.color));
-		}
-
-		const header = laneEl.createDiv({ cls: "deck-lane-header" });
+		const header = colEl.createDiv({ cls: "deck-type-column-header" });
 		const dot = header.createSpan({ cls: "deck-type-dot" });
 		if (groupLane.color !== null) {
 			dot.addClass("is-colored");
 			dot.style.setProperty("--deck-swatch-rgb", resolveCanvasColorRgb(groupLane.color));
 		}
 
-		header.createSpan({ cls: "deck-lane-static-title", text: groupLane.label });
+		header.createSpan({ cls: "deck-type-column-title", text: groupLane.label });
 		header.createSpan({ cls: "deck-count-pill", text: String(groupLane.cardIds.length) });
 
-		const addCardBtn = header.createEl("button", {
+		const addBtn = header.createEl("button", {
 			cls: "deck-icon-btn",
 			attr: { type: "button", title: `New ${groupLane.label} card` }
 		});
-		setIcon(addCardBtn, "plus");
-		addCardBtn.addEventListener("click", () => {
-			this.openNewCardInFirstAvailableLane(groupLane.isUntyped ? "" : groupLane.label);
+		setIcon(addBtn, "plus");
+		addBtn.addEventListener("click", (event) => {
+			event.stopPropagation();
+			this.createEmptyCardAtCell(0, colIndex, groupLane.isUntyped ? "" : groupLane.label);
 		});
 
-		const cardsContainer = laneEl.createDiv({ cls: "deck-lane-cards" });
-		for (const cardId of groupLane.cardIds) {
+		const stackEl = colEl.createDiv({ cls: "deck-type-stack" });
+		stackEl.style.width = `${CARD_WIDTH}px`;
+		stackEl.style.height = `${groupLane.cardIds.length > 0 ? cardH + (groupLane.cardIds.length - 1) * stackStep : cardH}px`;
+		colEl.style.height = `${TYPE_HEADER_HEIGHT + parseFloat(stackEl.style.height)}px`;
+
+		groupLane.cardIds.forEach((cardId, index) => {
 			const card = findCard(deck, cardId);
-			this.renderDraggableCardSlot(cardsContainer, deck, deckFile, card, groupLane.key);
-		}
+			const cardEl = this.renderBoardCard(stackEl, deck, deckFile, card, groupLane.key);
+			cardEl.style.top = `${index * stackStep}px`;
+			cardEl.style.zIndex = String(index + 1);
+		});
 
-		cardsContainer.addEventListener("dragover", (event) => {
-			if (this.dragPayload?.kind !== "card") {
+		colEl.addEventListener("dragover", (event: DragEvent) => {
+			if (this.dragPayload === null) {
 				return;
 			}
 			event.preventDefault();
-			cardsContainer.addClass("is-card-drop-target");
+			event.stopPropagation();
+			colEl.addClass("is-type-col-drop-target");
 		});
 
-		cardsContainer.addEventListener("dragleave", (event) => {
-			if (event.relatedTarget instanceof Node && cardsContainer.contains(event.relatedTarget)) {
+		colEl.addEventListener("dragleave", (event: DragEvent) => {
+			if (event.relatedTarget instanceof Node && colEl.contains(event.relatedTarget)) {
 				return;
 			}
-			cardsContainer.removeClass("is-card-drop-target");
+			colEl.removeClass("is-type-col-drop-target");
 		});
 
-		cardsContainer.addEventListener("drop", (event) => {
-			cardsContainer.removeClass("is-card-drop-target");
-			if (this.dragPayload?.kind !== "card") {
+		colEl.addEventListener("drop", (event: DragEvent) => {
+			colEl.removeClass("is-type-col-drop-target");
+			if (this.dragPayload === null) {
 				return;
 			}
 			event.preventDefault();
+			event.stopPropagation();
 			const payload = this.dragPayload;
 			this.dragPayload = null;
-			this.clearDropMarkers();
-			reassignCardTypeForGroupDrop(
-				deck,
-				payload.cardId,
-				payload.sourceTypeKey,
-				groupLane.isUntyped ? null : groupLane.key,
-				groupLane.isUntyped ? null : groupLane.label
-			);
+			for (const cardId of payload.cardIds) {
+				reassignCardTypeForGroupDrop(
+					deck,
+					cardId,
+					payload.sourceTypeKey,
+					groupLane.isUntyped ? null : groupLane.key,
+					groupLane.isUntyped ? null : groupLane.label
+				);
+			}
 			this.commitChanges();
 		});
 	}
 
-	private renderDraggableCardSlot(
+	private renderBoardCard(
 		container: HTMLElement,
 		deck: DeckData,
 		deckFile: TFile,
 		card: DeckCard,
 		sourceTypeKey: string | null
 	): HTMLElement {
+		const editingField =
+			this.editingTarget !== null && this.editingTarget.cardId === card.id
+				? this.editingTarget.field
+				: null;
+
 		const cardEl = renderDeckCard(container, {
 			app: this.app,
 			deckFile,
 			card,
 			typeColors: deck.typeColors,
 			compact: deck.view.compact,
-			onEdit: (targetCard) => this.openEditCardModal(targetCard),
-			onDuplicate: (targetCard) => {
-				duplicateCard(deck, targetCard.id);
+			isSelected: this.selectedCardIds.has(card.id),
+			editingField,
+			isInternalDragActive: () => this.dragPayload !== null,
+			onSelect: (cardId, additive) => {
+				if (additive) {
+					if (this.selectedCardIds.has(cardId)) {
+						this.selectedCardIds.delete(cardId);
+					} else {
+						this.selectedCardIds.add(cardId);
+					}
+					this.editingTarget = null;
+					this.render();
+					return;
+				}
+				if (
+					this.selectedCardIds.size !== 1 ||
+					!this.selectedCardIds.has(cardId) ||
+					this.editingTarget !== null
+				) {
+					this.selectedCardIds = new Set([cardId]);
+					this.editingTarget = null;
+					this.render();
+				}
+			},
+			onStartEdit: (cardId, field) => {
+				this.hideHoverPreview();
+				this.selectedCardIds = new Set([cardId]);
+				this.editingCellTitle = null;
+				this.editingTarget = { cardId, field };
+				this.render();
+			},
+			onCommitEdit: (cardId, patch, nextField) => {
+				updateCard(deck, cardId, patch);
+				this.selectedCardIds = new Set([cardId]);
+				this.editingTarget = nextField ? { cardId, field: nextField } : null;
 				this.commitChanges();
 			},
-			onDelete: (targetCard) => {
-				deleteCard(deck, targetCard.id);
+			onCancelEdit: () => {
+				this.editingTarget = null;
+				this.render();
+			},
+			onUpdateImagePosition: (cardId, posX, posY) => {
+				updateCard(deck, cardId, { imagePosX: posX, imagePosY: posY });
+				this.history.record(serializeDeck(deck));
+				this.requestSave();
+			},
+			onClearImage: (cardId) => {
+				updateCard(deck, cardId, { image: "", imagePosX: 50, imagePosY: 50 });
+				if (this.editingTarget?.cardId === cardId && this.editingTarget.field === "image") {
+					this.editingTarget = null;
+				}
+				this.commitChanges();
+			},
+			onAddToGroup: (cardId) => {
+				const sourceCard = findCard(deck, cardId);
+				const created = createCardInCell(deck, sourceCard.row, sourceCard.col);
+				this.selectedCardIds = new Set([created.id]);
+				this.editingCellTitle = null;
+				this.editingTarget = { cardId: created.id, field: "title" };
+				this.commitChanges();
+			},
+			onDuplicate: (cardId) => {
+				const copy = duplicateCard(deck, cardId);
+				this.selectedCardIds = new Set([copy.id]);
+				this.editingTarget = null;
+				this.commitChanges();
+			},
+			onDelete: (cardId) => {
+				deleteCard(deck, cardId);
+				this.selectedCardIds.delete(cardId);
+				if (this.editingTarget?.cardId === cardId) {
+					this.editingTarget = null;
+				}
 				this.commitChanges();
 			},
 			onImageDrop: (targetCard, dataTransfer) => {
@@ -891,14 +1686,43 @@ export class DeckView extends TextFileView {
 			}
 		});
 
-		cardEl.setAttr("draggable", "true");
+		cardEl.setAttr("draggable", editingField === null ? "true" : "false");
 
-		cardEl.addEventListener("dragstart", (event) => {
+		cardEl.addEventListener("contextmenu", (event: MouseEvent) => {
+			if (this.editingTarget?.cardId === card.id) {
+				return;
+			}
+			this.openCardContextMenu(event, card);
+		});
+
+		cardEl.addEventListener("dragstart", (event: DragEvent) => {
+			if (this.editingTarget?.cardId === card.id || this.isSpaceDown) {
+				event.preventDefault();
+				return;
+			}
 			event.stopPropagation();
 			this.hideHoverPreview();
-			this.dragPayload = { kind: "card", cardId: card.id, sourceTypeKey };
-			cardEl.addClass("is-dragging");
-			event.dataTransfer?.setData("text/plain", card.id);
+			this.hideHoverCell();
+			this.hideCellPencil();
+
+			let dragIds: string[];
+			if (this.selectedCardIds.has(card.id) && this.selectedCardIds.size > 1) {
+				dragIds = getOrderedCards(deck)
+					.filter((candidate) => this.selectedCardIds.has(candidate.id))
+					.map((candidate) => candidate.id);
+			} else {
+				this.selectedCardIds = new Set([card.id]);
+				dragIds = [card.id];
+			}
+
+			this.dragPayload = { cardIds: dragIds, anchorCardId: card.id, sourceTypeKey };
+			const dragSet = new Set(dragIds);
+			this.worldEl?.querySelectorAll<HTMLElement>(".deck-card[data-card-id]").forEach((el) => {
+				if (el.dataset.cardId && dragSet.has(el.dataset.cardId)) {
+					el.addClass("is-dragging");
+				}
+			});
+			event.dataTransfer?.setData("text/plain", dragIds.join(","));
 			if (event.dataTransfer) {
 				event.dataTransfer.effectAllowed = "move";
 			}
@@ -906,21 +1730,21 @@ export class DeckView extends TextFileView {
 
 		cardEl.addEventListener("dragend", () => {
 			this.dragPayload = null;
-			this.clearDropMarkers();
-			cardEl.removeClass("is-dragging");
+			this.hideHoverCell();
+			this.clearDropHighlights();
+			this.contentEl.querySelectorAll(".deck-card.is-dragging").forEach((el) => {
+				el.removeClass("is-dragging");
+			});
 		});
 
-		cardEl.addEventListener("click", (event) => {
-			const target = event.target as HTMLElement | null;
-			if (target?.closest(".deck-card-actions")) {
-				return;
-			}
-			this.openEditCardModal(card);
-		});
-
-		if (deck.view.compact) {
+		if (deck.view.compact && editingField === null) {
 			cardEl.addEventListener("mouseenter", () => {
-				if (this.dragPayload === null) {
+				if (
+					this.dragPayload === null &&
+					this.editingTarget === null &&
+					!this.isPanning &&
+					!this.isBoxSelecting
+				) {
 					this.showHoverPreview(cardEl, card, deck, deckFile);
 				}
 			});
@@ -932,106 +1756,13 @@ export class DeckView extends TextFileView {
 		return cardEl;
 	}
 
-	private bindCardDropZone(
-		cardsContainer: HTMLElement,
-		deck: DeckData,
-		rowId: string,
-		laneId: string
-	): void {
-		cardsContainer.addEventListener("dragover", (event) => {
-			if (this.dragPayload?.kind === "card") {
-				event.preventDefault();
-				event.stopPropagation();
-				cardsContainer.addClass("is-card-drop-target");
-				this.updateCardDropIndicator(cardsContainer, event.clientY);
-				return;
-			}
-
-			if (event.dataTransfer && Array.from(event.dataTransfer.types).includes("Files")) {
-				event.preventDefault();
-				event.stopPropagation();
-				cardsContainer.addClass("is-card-drop-target");
-			}
-		});
-
-		cardsContainer.addEventListener("dragleave", (event) => {
-			if (event.relatedTarget instanceof Node && cardsContainer.contains(event.relatedTarget)) {
-				return;
-			}
-			cardsContainer.removeClass("is-card-drop-target");
-			this.removeDropIndicatorFrom(cardsContainer);
-		});
-
-		cardsContainer.addEventListener("drop", (event) => {
-			cardsContainer.removeClass("is-card-drop-target");
-			this.removeDropIndicatorFrom(cardsContainer);
-
-			if (this.dragPayload?.kind === "card") {
-				event.preventDefault();
-				event.stopPropagation();
-				const targetIndex = this.computeDropIndex(cardsContainer, event.clientY);
-				const cardId = this.dragPayload.cardId;
-				this.dragPayload = null;
-				this.clearDropMarkers();
-				moveCard(deck, cardId, rowId, laneId, targetIndex);
-				this.commitChanges();
-				return;
-			}
-
-			if (event.dataTransfer && Array.from(event.dataTransfer.types).includes("Files")) {
-				const droppedImage = extractImageFileFromDataTransfer(event.dataTransfer);
-				if (droppedImage) {
-					event.preventDefault();
-					event.stopPropagation();
-					this.openNewCardModal(rowId, laneId, "", droppedImage);
-				}
-			}
-		});
-	}
-
-	private computeDropIndex(cardsContainer: HTMLElement, clientY: number): number {
-		const cardElements = Array.from(cardsContainer.querySelectorAll<HTMLElement>(":scope > .deck-card"));
-		for (let index = 0; index < cardElements.length; index += 1) {
-			const rect = cardElements[index].getBoundingClientRect();
-			if (clientY < rect.top + rect.height / 2) {
-				return index;
-			}
-		}
-		return cardElements.length;
-	}
-
-	private updateCardDropIndicator(cardsContainer: HTMLElement, clientY: number): void {
-		this.removeDropIndicatorFrom(cardsContainer);
-		const indicator = document.createElement("div");
-		indicator.className = "deck-drop-indicator";
-
-		const cardElements = Array.from(cardsContainer.querySelectorAll<HTMLElement>(":scope > .deck-card"));
-		const dropIndex = this.computeDropIndex(cardsContainer, clientY);
-		if (dropIndex >= cardElements.length) {
-			cardsContainer.appendChild(indicator);
-		} else {
-			cardsContainer.insertBefore(indicator, cardElements[dropIndex]);
-		}
-	}
-
-	private removeDropIndicatorFrom(container: HTMLElement): void {
-		const existing = container.querySelectorAll(".deck-drop-indicator");
-		existing.forEach((el) => el.remove());
-	}
-
-	private clearDropMarkers(): void {
-		this.contentEl.querySelectorAll(".deck-drop-indicator").forEach((el) => el.remove());
+	private clearDropHighlights(): void {
 		this.contentEl
-			.querySelectorAll(
-				".is-card-drop-target, .is-lane-drop-before, .is-lane-drop-after, .is-row-drop-before, .is-row-drop-after, .is-lane-track-drop"
-			)
+			.querySelectorAll(".is-stack-drop-target, .is-type-col-drop-target, .is-image-drop-target")
 			.forEach((el) => {
-				el.removeClass("is-card-drop-target");
-				el.removeClass("is-lane-drop-before");
-				el.removeClass("is-lane-drop-after");
-				el.removeClass("is-row-drop-before");
-				el.removeClass("is-row-drop-after");
-				el.removeClass("is-lane-track-drop");
+				el.removeClass("is-stack-drop-target");
+				el.removeClass("is-type-col-drop-target");
+				el.removeClass("is-image-drop-target");
 			});
 	}
 
@@ -1049,12 +1780,14 @@ export class DeckView extends TextFileView {
 			card,
 			typeColors: deck.typeColors,
 			compact: false,
+			isSelected: false,
+			editingField: null,
 			interactive: false
 		});
 
 		const anchorRect = anchorEl.getBoundingClientRect();
-		const previewWidth = 236;
-		const previewHeight = 320;
+		const previewWidth = CARD_WIDTH;
+		const previewHeight = CARD_HEIGHT;
 		const margin = 12;
 
 		let left = anchorRect.right + margin;
@@ -1081,63 +1814,46 @@ export class DeckView extends TextFileView {
 		}
 	}
 
-	private openNewCardInFirstAvailableLane(initialTypeLine = ""): void {
+	private createEmptyCardAtCell(row: number, col: number, initialTypeLine = ""): void {
 		const deck = this.requireDeck();
-		let targetRow = deck.rows[0];
-		if (!targetRow) {
-			targetRow = addHorizontalLane(deck, "Main Deck");
-		}
-		let targetLane = targetRow.lanes[0];
-		if (!targetLane) {
-			targetLane = addVerticalLane(deck, targetRow.id, "Lane 1");
-		}
-		this.openNewCardModal(targetRow.id, targetLane.id, initialTypeLine);
+		const card = createCardInCell(deck, row, col, { typeLine: initialTypeLine });
+		this.selectedCardIds = new Set([card.id]);
+		this.editingCellTitle = null;
+		this.editingTarget = { cardId: card.id, field: "title" };
+		this.commitChanges();
 	}
 
-	private openNewCardModal(
-		rowId: string,
-		laneId: string,
-		initialTypeLine = "",
-		initialPendingFile?: File
-	): void {
-		this.hideHoverPreview();
-		const deck = this.requireDeck();
-		const deckFile = this.requireFile();
-
-		const modal = new CardEditorModal({
-			app: this.app,
-			deckFile,
-			typeColors: deck.typeColors,
-			initialTypeLine,
-			initialPendingFile,
-			onSubmit: (input) => {
-				createCardInLane(deck, rowId, laneId, input);
-				this.commitChanges();
-			}
-		});
-		modal.open();
+	private getViewportCenterCell(): CellCoord {
+		if (!this.viewportEl) {
+			throw new Error("Canvas viewport is not mounted");
+		}
+		const rect = this.viewportEl.getBoundingClientRect();
+		return this.screenToCell(rect.left + rect.width / 2, rect.top + rect.height / 2);
 	}
 
-	private openEditCardModal(card: DeckCard): void {
-		this.hideHoverPreview();
-		const deck = this.requireDeck();
+	private async saveDataTransferImage(
+		dataTransfer: DataTransfer,
+		suggestedBaseName: string
+	): Promise<string | null> {
 		const deckFile = this.requireFile();
 
-		const modal = new CardEditorModal({
-			app: this.app,
-			deckFile,
-			typeColors: deck.typeColors,
-			existingCard: card,
-			onSubmit: (input) => {
-				updateCard(deck, card.id, input);
-				this.commitChanges();
-			},
-			onDelete: () => {
-				deleteCard(deck, card.id);
-				this.commitChanges();
-			}
-		});
-		modal.open();
+		const externalImage = extractImageFileFromDataTransfer(dataTransfer);
+		if (externalImage) {
+			return saveImageNextToDeck(
+				this.app,
+				deckFile,
+				externalImage,
+				suggestedBaseName || externalImage.name.replace(/\.[^.]+$/, "") || "card-art",
+				externalImage.name
+			);
+		}
+
+		const vaultImage = extractVaultImageFromDataTransfer(this.app, deckFile, dataTransfer);
+		if (vaultImage) {
+			return copyVaultImageNextToDeck(this.app, deckFile, vaultImage);
+		}
+
+		return null;
 	}
 
 	private async handleDirectImageDropOnCard(
@@ -1145,34 +1861,78 @@ export class DeckView extends TextFileView {
 		dataTransfer: DataTransfer
 	): Promise<void> {
 		const deck = this.requireDeck();
-		const deckFile = this.requireFile();
-
 		try {
-			const externalImage = extractImageFileFromDataTransfer(dataTransfer);
-			if (externalImage) {
-				const savedName = await saveImageNextToDeck(
-					this.app,
-					deckFile,
-					externalImage,
-					card.title.trim() || externalImage.name.replace(/\.[^.]+$/, "") || "card-art",
-					externalImage.name
-				);
-				card.image = savedName;
-				this.commitChanges();
+			const savedName = await this.saveDataTransferImage(dataTransfer, card.title.trim());
+			if (!savedName) {
 				return;
 			}
-
-			const vaultImage = extractVaultImageFromDataTransfer(this.app, deckFile, dataTransfer);
-			if (vaultImage) {
-				const savedName = await copyVaultImageNextToDeck(this.app, deckFile, vaultImage);
-				card.image = savedName;
-				this.commitChanges();
-				return;
-			}
-
-			new Notice("Dropped item is not a supported image.");
+			updateCard(deck, card.id, { image: savedName, imagePosX: 50, imagePosY: 50 });
+			this.selectedCardIds = new Set([card.id]);
+			this.commitChanges();
 		} catch (error) {
 			new Notice(`Failed to attach image: ${(error as Error).message}`);
+			throw error;
+		}
+	}
+
+	private async handleImageDropOnEmptyCanvas(
+		row: number,
+		col: number,
+		dataTransfer: DataTransfer
+	): Promise<void> {
+		const deck = this.requireDeck();
+		try {
+			const savedName = await this.saveDataTransferImage(dataTransfer, "");
+			if (!savedName) {
+				return;
+			}
+			const created = createCardInCell(deck, row, col, { image: savedName });
+			this.selectedCardIds = new Set([created.id]);
+			this.editingCellTitle = null;
+			this.editingTarget = { cardId: created.id, field: "title" };
+			this.commitChanges();
+		} catch (error) {
+			new Notice(`Failed to attach image: ${(error as Error).message}`);
+			throw error;
+		}
+	}
+
+	private async handleClipboardImagePaste(imageFile: File): Promise<void> {
+		const deck = this.requireDeck();
+		const deckFile = this.requireFile();
+		try {
+			if (this.selectedCardIds.size === 1) {
+				const singleId = Array.from(this.selectedCardIds)[0];
+				if (deck.cards[singleId]) {
+					const card = deck.cards[singleId];
+					const savedName = await saveImageNextToDeck(
+						this.app,
+						deckFile,
+						imageFile,
+						card.title.trim() || "card-art",
+						imageFile.name
+					);
+					updateCard(deck, card.id, { image: savedName, imagePosX: 50, imagePosY: 50 });
+					this.commitChanges();
+					return;
+				}
+			}
+
+			const cell = this.getViewportCenterCell();
+			const savedName = await saveImageNextToDeck(
+				this.app,
+				deckFile,
+				imageFile,
+				"card-art",
+				imageFile.name
+			);
+			const created = createCardInCell(deck, cell.row, cell.col, { image: savedName });
+			this.selectedCardIds = new Set([created.id]);
+			this.editingCellTitle = null;
+			this.editingTarget = { cardId: created.id, field: "title" };
+			this.commitChanges();
+		} catch (error) {
+			new Notice(`Failed to paste image: ${(error as Error).message}`);
 			throw error;
 		}
 	}

@@ -1,26 +1,32 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { hexToRgbTriplet, isValidCanvasColor, resolveCanvasColorRgb } from "../src/color-utils";
+import { DeckHistory } from "../src/deck-history";
 import {
-	addHorizontalLane,
-	addVerticalLane,
 	buildTypeGroupLanes,
 	collectDeckTypes,
-	createCardInLane,
+	computeRowLayoutMetrics,
+	createCardInCell,
 	createDefaultDeck,
 	deleteCard,
-	deleteHorizontalLane,
 	duplicateCard,
 	getCardColor,
-	getDeckStats,
-	moveCard,
-	moveVerticalLane,
+	getCardsInCell,
+	getCellGroups,
+	getCellTitle,
+	groupCardsInFirstCell,
+	moveCardsRelative,
+	moveCardsToCell,
+	moveCardToCell,
+	parseCellKey,
 	parseDeckJson,
 	parseTypeLine,
 	reassignCardTypeForGroupDrop,
-	reorderHorizontalLane,
 	serializeDeck,
-	setTypeColor
+	setCellTitle,
+	setTypeColor,
+	spreadCardsRight,
+	updateCard
 } from "../src/deck-model";
 
 test("parseTypeLine parses space-separated words and excludes dash separators", () => {
@@ -39,11 +45,8 @@ test("parseTypeLine parses space-separated words and excludes dash separators", 
 
 test("getCardColor selects the first colored type in the card type list", () => {
 	const deck = createDefaultDeck();
-	const row = deck.rows[0];
-	const lane = row.lanes[0];
-	const card = createCardInLane(deck, row.id, lane.id, {
+	const card = createCardInCell(deck, 0, 0, {
 		title: "Elara",
-		image: "",
 		typeLine: "Protagonist Character - Human Witch",
 		description: "Draws a card.",
 		value: 3
@@ -66,21 +69,14 @@ test("getCardColor selects the first colored type in the card type list", () => 
 
 test("collectDeckTypes compiles sorted unique types with counts and colors", () => {
 	const deck = createDefaultDeck();
-	const row = deck.rows[0];
-	const lane = row.lanes[0];
-
-	createCardInLane(deck, row.id, lane.id, {
+	createCardInCell(deck, 0, 0, {
 		title: "Elara",
-		image: "",
 		typeLine: "Protagonist Character - Human Witch",
-		description: "",
 		value: 3
 	});
-	createCardInLane(deck, row.id, lane.id, {
+	createCardInCell(deck, -1, 2, {
 		title: "Hex",
-		image: "",
 		typeLine: "Spell - Witch",
-		description: "",
 		value: 1
 	});
 
@@ -101,21 +97,14 @@ test("collectDeckTypes compiles sorted unique types with counts and colors", () 
 
 test("buildTypeGroupLanes supports both primary and all matching modes", () => {
 	const deck = createDefaultDeck();
-	const row = deck.rows[0];
-	const lane = row.lanes[0];
-
-	const elara = createCardInLane(deck, row.id, lane.id, {
+	const elara = createCardInCell(deck, 0, 0, {
 		title: "Elara",
-		image: "",
 		typeLine: "Protagonist Character - Human Witch",
-		description: "",
 		value: 3
 	});
-	const token = createCardInLane(deck, row.id, lane.id, {
+	const token = createCardInCell(deck, 0, 0, {
 		title: "Blank Token",
-		image: "",
 		typeLine: "",
-		description: "",
 		value: null
 	});
 
@@ -137,51 +126,163 @@ test("buildTypeGroupLanes supports both primary and all matching modes", () => {
 	);
 });
 
-test("cards and lanes move cleanly across horizontal and vertical lanes", () => {
+test("supports negative/positive coords, multiple cards in one group, ordering, duplicate, move, delete", () => {
 	const deck = createDefaultDeck();
-	const row1 = deck.rows[0];
-	const row2 = addHorizontalLane(deck, "Sideboard");
-	const row2Lane2 = addVerticalLane(deck, row2.id, "Tech");
 
-	const c1 = createCardInLane(deck, row1.id, row1.lanes[0].id, {
-		title: "Card A",
-		image: "",
-		typeLine: "Spell",
-		description: "",
-		value: 2
+	const c1 = createCardInCell(deck, -2, -3, { title: "First", value: 1 });
+	const c2 = createCardInCell(deck, -2, -3, { title: "Second", value: 2 });
+	assert.equal(c1.order, 0);
+	assert.equal(c2.order, 1);
+
+	const c1Copy = duplicateCard(deck, c1.id);
+	assert.equal(c1Copy.row, -2);
+	assert.equal(c1Copy.col, -3);
+	assert.deepEqual(
+		getCardsInCell(deck, -2, -3).map((c) => c.id),
+		[c1.id, c1Copy.id, c2.id]
+	);
+	assert.deepEqual(
+		getCardsInCell(deck, -2, -3).map((c) => c.order),
+		[0, 1, 2]
+	);
+
+	moveCardToCell(deck, c2.id, -2, -3, 0);
+	assert.deepEqual(
+		getCardsInCell(deck, -2, -3).map((c) => c.id),
+		[c2.id, c1.id, c1Copy.id]
+	);
+
+	const c3 = createCardInCell(deck, 3, 5, { title: "Remote", value: 4 });
+	moveCardToCell(deck, c1Copy.id, 3, 5, 0);
+	assert.deepEqual(
+		getCardsInCell(deck, 3, 5).map((c) => c.id),
+		[c1Copy.id, c3.id]
+	);
+	assert.deepEqual(
+		getCardsInCell(deck, -2, -3).map((c) => c.order),
+		[0, 1]
+	);
+
+	const groups = getCellGroups(deck);
+	assert.equal(groups.length, 2);
+	assert.equal(groups[0].row, -2);
+	assert.equal(groups[0].col, -3);
+	assert.equal(groups[1].row, 3);
+	assert.equal(groups[1].col, 5);
+
+	updateCard(deck, c3.id, { value: 10 });
+	assert.equal(deck.cards[c3.id].value, 10);
+
+	deleteCard(deck, c2.id);
+	assert.deepEqual(
+		getCardsInCell(deck, -2, -3).map((c) => ({ id: c.id, order: c.order })),
+		[{ id: c1.id, order: 0 }]
+	);
+
+	const m1 = createCardInCell(deck, 0, 0, { title: "M1" });
+	const m2 = createCardInCell(deck, 0, 1, { title: "M2" });
+	const m3 = createCardInCell(deck, 1, 0, { title: "M3" });
+	moveCardsToCell(deck, [m3.id, m1.id, m2.id], 5, 5);
+	assert.deepEqual(
+		getCardsInCell(deck, 5, 5).map((c) => ({ id: c.id, order: c.order })),
+		[
+			{ id: m1.id, order: 0 },
+			{ id: m2.id, order: 1 },
+			{ id: m3.id, order: 2 }
+		]
+	);
+	assert.deepEqual(getCardsInCell(deck, 0, 0), []);
+	assert.deepEqual(getCardsInCell(deck, 0, 1), []);
+	assert.deepEqual(getCardsInCell(deck, 1, 0), []);
+	assert.throws(() => moveCardsToCell(deck, [], 0, 0), /empty list/);
+});
+
+test("cell titles persist sparsely and include titled empty cells in getCellGroups", () => {
+	const deck = createDefaultDeck();
+	setCellTitle(deck, -1, 2, "  Main Combo  ");
+	assert.equal(getCellTitle(deck, -1, 2), "Main Combo");
+	assert.equal(getCellTitle(deck, 0, 0), "");
+
+	const groups = getCellGroups(deck);
+	assert.equal(groups.length, 1);
+	assert.deepEqual(groups[0], {
+		key: "-1:2",
+		row: -1,
+		col: 2,
+		title: "Main Combo",
+		cards: []
 	});
-	const c2 = duplicateCard(deck, c1.id);
-	assert.deepEqual(row1.lanes[0].cardIds, [c1.id, c2.id]);
 
-	moveCard(deck, c2.id, row2.id, row2Lane2.id, 0);
-	assert.deepEqual(row1.lanes[0].cardIds, [c1.id]);
-	assert.deepEqual(row2Lane2.cardIds, [c2.id]);
+	setCellTitle(deck, -1, 2, "   ");
+	assert.equal(getCellTitle(deck, -1, 2), "");
+	assert.deepEqual(getCellGroups(deck), []);
+	assert.deepEqual(parseCellKey("-12:34"), { row: -12, col: 34 });
+	assert.throws(() => parseCellKey("bad:key"), /Invalid cell key/);
+});
 
-	moveVerticalLane(deck, row2.id, row2Lane2.id, row1.id, 1);
-	assert.equal(row1.lanes[1].id, row2Lane2.id);
+test("computeRowLayoutMetrics expands rows for stacked cards and titles across negative and positive rows", () => {
+	const deck = createDefaultDeck();
+	const opts = {
+		baseCellHeight: 352,
+		cardHeight: 312,
+		padY: 20,
+		stackStep: 34,
+		titleOffset: 24
+	};
 
-	reorderHorizontalLane(deck, row2.id, 0);
-	assert.equal(deck.rows[0].id, row2.id);
+	const emptyMetrics = computeRowLayoutMetrics(deck, opts);
+	assert.equal(emptyMetrics.getRowHeight(0), 352);
+	assert.equal(emptyMetrics.getRowTop(2), 704);
+	assert.equal(emptyMetrics.getRowTop(-1), -352);
+	assert.equal(emptyMetrics.worldYToRow(-1), -1);
+	assert.equal(emptyMetrics.worldYToRow(352), 1);
 
-	const stats = getDeckStats(deck);
-	assert.deepEqual(stats, { cardCount: 2, totalValue: 4, valuedCardCount: 2 });
+	createCardInCell(deck, 0, 0, { title: "A" });
+	createCardInCell(deck, 0, 0, { title: "B" });
+	createCardInCell(deck, 0, 0, { title: "C" });
+	setCellTitle(deck, 0, 1, "Side");
+	createCardInCell(deck, -2, 0, { title: "Top1" });
+	createCardInCell(deck, -2, 0, { title: "Top2" });
+	setCellTitle(deck, -2, 0, "Header");
 
-	deleteCard(deck, c1.id);
-	assert.equal(Object.keys(deck.cards).length, 1);
+	const metrics = computeRowLayoutMetrics(deck, opts);
+	const expectedRow0 = 20 + 312 + 2 * 34 + 20;
+	const expectedRowNeg2 = 20 + 24 + 312 + 34 + 20;
 
-	deleteHorizontalLane(deck, row1.id);
-	assert.equal(Object.keys(deck.cards).length, 0);
+	assert.equal(metrics.getRowHeight(0), expectedRow0);
+	assert.equal(metrics.getRowHeight(1), 352);
+	assert.equal(metrics.getRowHeight(-1), 352);
+	assert.equal(metrics.getRowHeight(-2), expectedRowNeg2);
+
+	assert.equal(metrics.getRowTop(0), 0);
+	assert.equal(metrics.getRowTop(1), expectedRow0);
+	assert.equal(metrics.getRowTop(2), expectedRow0 + 352);
+	assert.equal(metrics.getRowTop(-1), -352);
+	assert.equal(metrics.getRowTop(-2), -352 - expectedRowNeg2);
+
+	for (let r = -4; r <= 4; r += 1) {
+		const top = metrics.getRowTop(r);
+		const height = metrics.getRowHeight(r);
+		assert.equal(metrics.getRowTop(r + 1), top + height);
+		assert.equal(metrics.worldYToRow(top), r);
+		assert.equal(metrics.worldYToRow(top + height - 1), r);
+	}
+
+	const range = metrics.getVisibleRowRange(metrics.getRowTop(-2) + 5, metrics.getRowTop(2) + 5);
+	assert.deepEqual(range, { startRow: -2, endRow: 2 });
+
+	const editingMetrics = computeRowLayoutMetrics(deck, {
+		...opts,
+		editingTitleCell: { row: 3, col: 0 }
+	});
+	assert.equal(editingMetrics.getRowHeight(3), 352 + 24);
 });
 
 test("reassignCardTypeForGroupDrop updates card type lines accurately", () => {
 	const deck = createDefaultDeck();
-	const row = deck.rows[0];
-	const lane = row.lanes[0];
-	const card = createCardInLane(deck, row.id, lane.id, {
+	const card = createCardInCell(deck, 0, 0, {
 		title: "Elara",
-		image: "",
 		typeLine: "Protagonist Character - Human Witch",
-		description: "",
 		value: 3
 	});
 
@@ -195,15 +296,23 @@ test("reassignCardTypeForGroupDrop updates card type lines accurately", () => {
 	assert.equal(card.typeLine, "Artifact");
 });
 
-test("serialization roundtrip and strict validation throw on corrupt input", () => {
+test("v3 serialization roundtrip and strict rejection of old or corrupt decks", () => {
 	const deck = createDefaultDeck();
-	createCardInLane(deck, deck.rows[0].id, deck.rows[0].lanes[0].id, {
+	createCardInCell(deck, -1, 2, {
 		title: "Fireball",
 		image: "fireball.png",
 		typeLine: "Spell - Fire",
 		description: "Deals 3 damage.",
 		value: 2
 	});
+	createCardInCell(deck, -1, 2, {
+		title: "Spark",
+		image: "",
+		typeLine: "Spell - Fire",
+		description: "Deals 1 damage.",
+		value: 1
+	});
+	setCellTitle(deck, -1, 2, "Burn");
 	setTypeColor(deck, "fire", "1");
 
 	const raw = serializeDeck(deck);
@@ -211,11 +320,46 @@ test("serialization roundtrip and strict validation throw on corrupt input", () 
 	assert.deepEqual(restored, deck);
 
 	assert.throws(() => parseDeckJson("{broken json"), /Failed to parse/);
+	assert.throws(() => parseDeckJson(JSON.stringify({ version: 1 })), /Unsupported \.deck version/);
 	assert.throws(() => parseDeckJson(JSON.stringify({ version: 2 })), /Unsupported \.deck version/);
 
-	const corrupt = JSON.parse(raw);
-	corrupt.rows[0].lanes[0].cardIds.push("card_missing");
-	assert.throws(() => parseDeckJson(JSON.stringify(corrupt)), /missing card/);
+	const missingTitles = JSON.parse(raw);
+	delete missingTitles.cellTitles;
+	const firstCardId = Object.keys(missingTitles.cards)[0];
+	delete missingTitles.cards[firstCardId].imagePosX;
+	delete missingTitles.cards[firstCardId].imagePosY;
+	const parsedWithoutTitles = parseDeckJson(JSON.stringify(missingTitles));
+	assert.deepEqual(parsedWithoutTitles.cellTitles, {});
+	assert.equal(parsedWithoutTitles.cards[firstCardId].imagePosX, 50);
+	assert.equal(parsedWithoutTitles.cards[firstCardId].imagePosY, 50);
+
+	const badImagePos = JSON.parse(raw);
+	badImagePos.cards[firstCardId].imagePosX = 150;
+	assert.throws(() => parseDeckJson(JSON.stringify(badImagePos)), /Invalid percentage/);
+
+	const updated = updateCard(deck, firstCardId, { imagePosX: 25, imagePosY: 75 });
+	assert.equal(updated.imagePosX, 25);
+	assert.equal(updated.imagePosY, 75);
+	const duped = duplicateCard(deck, firstCardId);
+	assert.equal(duped.imagePosX, 25);
+	assert.equal(duped.imagePosY, 75);
+
+	const nonObjectTitles = JSON.parse(raw);
+	nonObjectTitles.cellTitles = [];
+	assert.throws(() => parseDeckJson(JSON.stringify(nonObjectTitles)), /cellTitles/);
+
+	const badTitleKey = JSON.parse(raw);
+	badTitleKey.cellTitles["abc:1"] = "Nope";
+	assert.throws(() => parseDeckJson(JSON.stringify(badTitleKey)), /Invalid cell key/);
+
+	const negativeOrder = JSON.parse(raw);
+	const firstId = Object.keys(negativeOrder.cards)[0];
+	negativeOrder.cards[firstId].order = -1;
+	assert.throws(() => parseDeckJson(JSON.stringify(negativeOrder)), /negative order/);
+
+	const floatRow = JSON.parse(raw);
+	floatRow.cards[firstId].row = 1.5;
+	assert.throws(() => parseDeckJson(JSON.stringify(floatRow)), /Invalid integer/);
 });
 
 test("color utilities validate and convert canvas colors", () => {
@@ -227,4 +371,181 @@ test("color utilities validate and convert canvas colors", () => {
 	assert.equal(hexToRgbTriplet("#ff8000"), "255, 128, 0");
 	assert.equal(resolveCanvasColorRgb("3"), "var(--color-yellow-rgb)");
 	assert.throws(() => hexToRgbTriplet("not-a-hex"), /Invalid hex color/);
+});
+
+test("moveCardsRelative preserves relative positions, handles overlaps, and validates inputs", () => {
+	const deck = createDefaultDeck();
+	const a1 = createCardInCell(deck, 0, 0, { title: "A1" });
+	const a2 = createCardInCell(deck, 0, 0, { title: "A2" });
+	const b = createCardInCell(deck, 0, 1, { title: "B" });
+	const c = createCardInCell(deck, 1, 2, { title: "C" });
+	const stay = createCardInCell(deck, 2, 1, { title: "Stay" });
+
+	moveCardsRelative(deck, [a1.id, a2.id, b.id, c.id], a1.id, 2, 0);
+	assert.deepEqual(
+		getCardsInCell(deck, 2, 0).map((card) => ({ id: card.id, order: card.order })),
+		[
+			{ id: a1.id, order: 0 },
+			{ id: a2.id, order: 1 }
+		]
+	);
+	assert.deepEqual(
+		getCardsInCell(deck, 2, 1).map((card) => ({ id: card.id, order: card.order })),
+		[
+			{ id: stay.id, order: 0 },
+			{ id: b.id, order: 1 }
+		]
+	);
+	assert.deepEqual(
+		getCardsInCell(deck, 3, 2).map((card) => ({ id: card.id, order: card.order })),
+		[{ id: c.id, order: 0 }]
+	);
+	assert.deepEqual(getCardsInCell(deck, 0, 0), []);
+	assert.deepEqual(getCardsInCell(deck, 0, 1), []);
+	assert.deepEqual(getCardsInCell(deck, 1, 2), []);
+
+	moveCardsRelative(deck, [a1.id, a2.id, b.id], a1.id, 2, 1);
+	assert.deepEqual(
+		getCardsInCell(deck, 2, 0).map((card) => card.id),
+		[]
+	);
+	assert.deepEqual(
+		getCardsInCell(deck, 2, 1).map((card) => ({ id: card.id, order: card.order })),
+		[
+			{ id: stay.id, order: 0 },
+			{ id: a1.id, order: 1 },
+			{ id: a2.id, order: 2 }
+		]
+	);
+	assert.deepEqual(
+		getCardsInCell(deck, 2, 2).map((card) => ({ id: card.id, order: card.order })),
+		[{ id: b.id, order: 0 }]
+	);
+
+	moveCardsRelative(deck, [a1.id, a2.id], a1.id, 2, 1, 0);
+	assert.deepEqual(
+		getCardsInCell(deck, 2, 1).map((card) => ({ id: card.id, order: card.order })),
+		[
+			{ id: a1.id, order: 0 },
+			{ id: a2.id, order: 1 },
+			{ id: stay.id, order: 2 }
+		]
+	);
+
+	const beforeNoop = serializeDeck(deck);
+	moveCardsRelative(deck, [a1.id, b.id], a1.id, 2, 1);
+	assert.equal(serializeDeck(deck), beforeNoop);
+
+	assert.throws(() => moveCardsRelative(deck, [], a1.id, 0, 0), /empty list/);
+	assert.throws(() => moveCardsRelative(deck, [a1.id], b.id, 0, 0), /Anchor card/);
+});
+
+test("groupCardsInFirstCell stacks cards onto the first selected card in the first cell", () => {
+	const deck = createDefaultDeck();
+	const before = createCardInCell(deck, -1, 0, { title: "Before" });
+	const first = createCardInCell(deck, -1, 0, { title: "First" });
+	const after = createCardInCell(deck, -1, 0, { title: "After" });
+	const second = createCardInCell(deck, -1, 2, { title: "Second" });
+	const third = createCardInCell(deck, 1, -2, { title: "Third" });
+
+	groupCardsInFirstCell(deck, [third.id, second.id, first.id]);
+	assert.deepEqual(
+		getCardsInCell(deck, -1, 0).map((card) => ({ id: card.id, order: card.order })),
+		[
+			{ id: before.id, order: 0 },
+			{ id: first.id, order: 1 },
+			{ id: second.id, order: 2 },
+			{ id: third.id, order: 3 },
+			{ id: after.id, order: 4 }
+		]
+	);
+	assert.deepEqual(getCardsInCell(deck, -1, 2), []);
+	assert.deepEqual(getCardsInCell(deck, 1, -2), []);
+	assert.throws(() => groupCardsInFirstCell(deck, []), /empty list/);
+});
+
+test("spreadCardsRight spreads piles and selected subsets one cell to the right", () => {
+	const deck = createDefaultDeck();
+	const p0 = createCardInCell(deck, 0, 0, { title: "P0" });
+	const p1 = createCardInCell(deck, 0, 0, { title: "P1" });
+	const p2 = createCardInCell(deck, 0, 0, { title: "P2" });
+	const existing = createCardInCell(deck, 0, 2, { title: "Existing" });
+
+	spreadCardsRight(deck, [p0.id, p1.id, p2.id]);
+	assert.deepEqual(
+		getCardsInCell(deck, 0, 0).map((card) => ({ id: card.id, order: card.order })),
+		[{ id: p0.id, order: 0 }]
+	);
+	assert.deepEqual(
+		getCardsInCell(deck, 0, 1).map((card) => ({ id: card.id, order: card.order })),
+		[{ id: p1.id, order: 0 }]
+	);
+	assert.deepEqual(
+		getCardsInCell(deck, 0, 2).map((card) => ({ id: card.id, order: card.order })),
+		[
+			{ id: existing.id, order: 0 },
+			{ id: p2.id, order: 1 }
+		]
+	);
+
+	const s0 = createCardInCell(deck, 2, 0, { title: "S0" });
+	const s1 = createCardInCell(deck, 2, 0, { title: "S1" });
+	const s2 = createCardInCell(deck, 2, 0, { title: "S2" });
+	spreadCardsRight(deck, [s2.id, s0.id]);
+	assert.deepEqual(
+		getCardsInCell(deck, 2, 0).map((card) => ({ id: card.id, order: card.order })),
+		[
+			{ id: s0.id, order: 0 },
+			{ id: s1.id, order: 1 }
+		]
+	);
+	assert.deepEqual(
+		getCardsInCell(deck, 2, 1).map((card) => ({ id: card.id, order: card.order })),
+		[{ id: s2.id, order: 0 }]
+	);
+
+	assert.throws(() => spreadCardsRight(deck, []), /empty list/);
+});
+
+test("DeckHistory supports reset, dedup, undo/redo, redo clearing, maxEntries, and validation", () => {
+	assert.throws(() => new DeckHistory(0), /Invalid maxEntries/);
+	assert.throws(() => new DeckHistory(1.5), /Invalid maxEntries/);
+
+	const history = new DeckHistory(3);
+	assert.equal(history.canUndo(), false);
+	assert.equal(history.canRedo(), false);
+	assert.equal(history.undo(), null);
+	assert.equal(history.redo(), null);
+
+	assert.equal(history.record("s0"), false);
+	assert.equal(history.record("s0"), false);
+	assert.equal(history.canUndo(), false);
+
+	assert.equal(history.record("s1"), true);
+	assert.equal(history.record("s2"), true);
+	assert.equal(history.canUndo(), true);
+	assert.equal(history.canRedo(), false);
+
+	assert.equal(history.undo(), "s1");
+	assert.equal(history.canRedo(), true);
+	assert.equal(history.undo(), "s0");
+	assert.equal(history.canUndo(), false);
+	assert.equal(history.undo(), null);
+
+	assert.equal(history.redo(), "s1");
+	assert.equal(history.record("s3"), true);
+	assert.equal(history.canRedo(), false);
+	assert.equal(history.redo(), null);
+
+	assert.equal(history.record("s4"), true);
+	assert.equal(history.record("s5"), true);
+	assert.equal(history.undo(), "s4");
+	assert.equal(history.undo(), "s3");
+	assert.equal(history.undo(), "s1");
+	assert.equal(history.undo(), null);
+
+	history.reset("fresh");
+	assert.equal(history.canUndo(), false);
+	assert.equal(history.canRedo(), false);
+	assert.equal(history.record("fresh"), false);
 });

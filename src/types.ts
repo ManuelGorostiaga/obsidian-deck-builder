@@ -8,34 +8,30 @@ export type CanvasColor = PresetCanvasColor | CustomHexColor;
 export type DeckGroupMode = "layout" | "type";
 export type TypeGroupMatchMode = "primary" | "all";
 
+export type CardEditableField = "title" | "value" | "typeLine" | "description" | "image";
+
 export interface DeckCard {
 	id: string;
+	row: number;
+	col: number;
+	order: number;
 	title: string;
 	image: string;
+	imagePosX: number;
+	imagePosY: number;
 	typeLine: string;
 	description: string;
 	value: number | null;
 }
 
-export interface DeckCardInput {
-	title: string;
-	image: string;
-	typeLine: string;
-	description: string;
-	value: number | null;
-}
-
-export interface VerticalLane {
-	id: string;
-	title: string;
-	cardIds: string[];
-}
-
-export interface HorizontalLane {
-	id: string;
-	title: string;
-	collapsed: boolean;
-	lanes: VerticalLane[];
+export interface DeckCardPatch {
+	title?: string;
+	image?: string;
+	imagePosX?: number;
+	imagePosY?: number;
+	typeLine?: string;
+	description?: string;
+	value?: number | null;
 }
 
 export interface DeckViewState {
@@ -45,9 +41,9 @@ export interface DeckViewState {
 }
 
 export interface DeckData {
-	version: 1;
-	rows: HorizontalLane[];
+	version: 3;
 	cards: Record<string, DeckCard>;
+	cellTitles: Record<string, string>;
 	typeColors: Record<string, CanvasColor>;
 	view: DeckViewState;
 }
@@ -67,8 +63,26 @@ export interface TypeGroupLane {
 	isUntyped: boolean;
 }
 
-export interface DeckStats {
-	cardCount: number;
-	totalValue: number;
-	valuedCardCount: number;
+export interface CellGroup {
+	key: string;
+	row: number;
+	col: number;
+	title: string;
+	cards: DeckCard[];
+}
+
+export interface RowLayoutOptions {
+	baseCellHeight: number;
+	cardHeight: number;
+	padY: number;
+	stackStep: number;
+	titleOffset: number;
+	editingTitleCell?: { row: number; col: number } | null;
+}
+
+export interface RowLayoutMetrics {
+	getRowHeight: (row: number) => number;
+	getRowTop: (row: number) => number;
+	worldYToRow: (worldY: number) => number;
+	getVisibleRowRange: (worldTop: number, worldBottom: number) => { startRow: number; endRow: number };
 }

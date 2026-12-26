@@ -1,23 +1,41 @@
 import { isValidCanvasColor } from "./color-utils";
 import {
 	CanvasColor,
+	CellGroup,
 	DeckCard,
-	DeckCardInput,
+	DeckCardPatch,
 	DeckData,
-	DeckStats,
 	DeckTypeSummary,
-	HorizontalLane,
-	TypeGroupLane,
-	VerticalLane
+	RowLayoutMetrics,
+	RowLayoutOptions,
+	TypeGroupLane
 } from "./types";
 
 const DASH_ONLY_PATTERN = /^[-–—]+$/;
+const CELL_KEY_PATTERN = /^-?\d+:-?\d+$/;
 const UNTYPED_LANE_KEY = "__untyped__";
 
 export function generateId(prefix: string): string {
 	const randomPart = Math.random().toString(36).slice(2, 10);
 	const timePart = Date.now().toString(36);
 	return `${prefix}_${timePart}_${randomPart}`;
+}
+
+export function cellKey(row: number, col: number): string {
+	assertInteger(row, "row");
+	assertInteger(col, "col");
+	return `${row}:${col}`;
+}
+
+export function parseCellKey(key: string): { row: number; col: number } {
+	if (!CELL_KEY_PATTERN.test(key)) {
+		throw new Error(`Invalid cell key: "${key}"`);
+	}
+	const [rowStr, colStr] = key.split(":");
+	return {
+		row: Number(rowStr),
+		col: Number(colStr)
+	};
 }
 
 export function normalizeTypeKey(typeName: string): string {
@@ -73,20 +91,9 @@ export function getCardColor(
 
 export function createDefaultDeck(): DeckData {
 	return {
-		version: 1,
-		rows: [
-			{
-				id: generateId("row"),
-				title: "Main Deck",
-				collapsed: false,
-				lanes: [
-					{ id: generateId("lane"), title: "Lane 1", cardIds: [] },
-					{ id: generateId("lane"), title: "Lane 2", cardIds: [] },
-					{ id: generateId("lane"), title: "Lane 3", cardIds: [] }
-				]
-			}
-		],
+		version: 3,
 		cards: {},
+		cellTitles: {},
 		typeColors: {},
 		view: {
 			compact: false,
@@ -103,33 +110,67 @@ function assertRecord(value: unknown, label: string): Record<string, unknown> {
 	return value as Record<string, unknown>;
 }
 
-function parseCardRecord(cardId: string, raw: unknown): DeckCard {
-	const obj = assertRecord(raw, `cards["${cardId}"]`);
-	if (typeof obj.id !== "string" || obj.id !== cardId) {
-		throw new Error(`Invalid card id for cards["${cardId}"]`);
+function assertInteger(value: unknown, label: string): number {
+	if (typeof value !== "number" || !Number.isInteger(value)) {
+		throw new Error(`Invalid integer for ${label}: ${String(value)}`);
 	}
-	if (typeof obj.title !== "string") {
-		throw new Error(`Invalid card title for "${cardId}"`);
+	return value;
+}
+
+function assertPercentage(value: unknown, label: string): number {
+	if (typeof value !== "number" || !Number.isFinite(value) || value < 0 || value > 100) {
+		throw new Error(`Invalid percentage for ${label}: ${String(value)}`);
 	}
-	if (typeof obj.image !== "string") {
-		throw new Error(`Invalid card image for "${cardId}"`);
+	return value;
+}
+
+function parseCellTitles(raw: unknown): Record<string, string> {
+	const obj = assertRecord(raw, "cellTitles");
+	const result: Record<string, string> = {};
+	for (const [key, value] of Object.entries(obj)) {
+		parseCellKey(key);
+		if (typeof value !== "string") {
+			throw new Error(`Invalid title string for cellTitles["${key}"]`);
+		}
+		const trimmed = value.trim();
+		if (trimmed.length > 0) {
+			result[key] = trimmed;
+		}
 	}
-	if (typeof obj.typeLine !== "string") {
-		throw new Error(`Invalid card typeLine for "${cardId}"`);
+	return result;
+}
+
+function parseTypeColors(raw: unknown): Record<string, CanvasColor> {
+	const obj = assertRecord(raw, "typeColors");
+	const typeColors: Record<string, CanvasColor> = {};
+	for (const [key, value] of Object.entries(obj)) {
+		const normalizedKey = normalizeTypeKey(key);
+		if (normalizedKey.length === 0) {
+			throw new Error("Invalid empty key in typeColors");
+		}
+		if (!isValidCanvasColor(value)) {
+			throw new Error(`Invalid color "${String(value)}" for type "${key}"`);
+		}
+		typeColors[normalizedKey] = value;
 	}
-	if (typeof obj.description !== "string") {
-		throw new Error(`Invalid card description for "${cardId}"`);
+	return typeColors;
+}
+
+function parseViewState(raw: unknown): DeckData["view"] {
+	const rawView = assertRecord(raw, "view");
+	if (typeof rawView.compact !== "boolean") {
+		throw new Error("Invalid view.compact flag");
 	}
-	if (obj.value !== null && (typeof obj.value !== "number" || !Number.isFinite(obj.value))) {
-		throw new Error(`Invalid card numeric value for "${cardId}"`);
+	if (rawView.groupBy !== "layout" && rawView.groupBy !== "type") {
+		throw new Error(`Invalid view.groupBy value: "${String(rawView.groupBy)}"`);
+	}
+	if (rawView.typeGroupMatch !== "primary" && rawView.typeGroupMatch !== "all") {
+		throw new Error(`Invalid view.typeGroupMatch value: "${String(rawView.typeGroupMatch)}"`);
 	}
 	return {
-		id: obj.id,
-		title: obj.title,
-		image: obj.image,
-		typeLine: obj.typeLine,
-		description: obj.description,
-		value: obj.value
+		compact: rawView.compact,
+		groupBy: rawView.groupBy,
+		typeGroupMatch: rawView.typeGroupMatch
 	};
 }
 
@@ -146,117 +187,73 @@ export function parseDeckJson(raw: string): DeckData {
 	}
 
 	const root = assertRecord(parsed, "root");
-	if (root.version !== 1) {
+	if (root.version !== 3) {
 		throw new Error(`Unsupported .deck version: ${String(root.version)}`);
 	}
 
 	const rawCards = assertRecord(root.cards, "cards");
 	const cards: Record<string, DeckCard> = {};
+
 	for (const [cardId, rawCard] of Object.entries(rawCards)) {
-		cards[cardId] = parseCardRecord(cardId, rawCard);
-	}
-
-	if (!Array.isArray(root.rows)) {
-		throw new Error("Invalid deck data: rows must be an array");
-	}
-
-	const referencedCardIds = new Set<string>();
-	const rows: HorizontalLane[] = root.rows.map((rawRow, rowIdx) => {
-		const rowObj = assertRecord(rawRow, `rows[${rowIdx}]`);
-		if (typeof rowObj.id !== "string" || rowObj.id.length === 0) {
-			throw new Error(`Invalid row id at rows[${rowIdx}]`);
+		const obj = assertRecord(rawCard, `cards["${cardId}"]`);
+		if (typeof obj.id !== "string" || obj.id !== cardId) {
+			throw new Error(`Invalid card id for cards["${cardId}"]`);
 		}
-		if (typeof rowObj.title !== "string") {
-			throw new Error(`Invalid row title at rows[${rowIdx}]`);
+		const row = assertInteger(obj.row, `cards["${cardId}"].row`);
+		const col = assertInteger(obj.col, `cards["${cardId}"].col`);
+		const order = assertInteger(obj.order, `cards["${cardId}"].order`);
+		if (order < 0) {
+			throw new Error(`Invalid negative order for cards["${cardId}"]`);
 		}
-		if (typeof rowObj.collapsed !== "boolean") {
-			throw new Error(`Invalid row collapsed flag at rows[${rowIdx}]`);
+		if (typeof obj.title !== "string") {
+			throw new Error(`Invalid card title for "${cardId}"`);
 		}
-		if (!Array.isArray(rowObj.lanes)) {
-			throw new Error(`Invalid lanes array at rows[${rowIdx}]`);
+		if (typeof obj.image !== "string") {
+			throw new Error(`Invalid card image for "${cardId}"`);
+		}
+		const imagePosX =
+			obj.imagePosX === undefined
+				? 50
+				: assertPercentage(obj.imagePosX, `cards["${cardId}"].imagePosX`);
+		const imagePosY =
+			obj.imagePosY === undefined
+				? 50
+				: assertPercentage(obj.imagePosY, `cards["${cardId}"].imagePosY`);
+		if (typeof obj.typeLine !== "string") {
+			throw new Error(`Invalid card typeLine for "${cardId}"`);
+		}
+		if (typeof obj.description !== "string") {
+			throw new Error(`Invalid card description for "${cardId}"`);
+		}
+		if (obj.value !== null && (typeof obj.value !== "number" || !Number.isFinite(obj.value))) {
+			throw new Error(`Invalid card numeric value for "${cardId}"`);
 		}
 
-		const lanes: VerticalLane[] = rowObj.lanes.map((rawLane, laneIdx) => {
-			const laneObj = assertRecord(rawLane, `rows[${rowIdx}].lanes[${laneIdx}]`);
-			if (typeof laneObj.id !== "string" || laneObj.id.length === 0) {
-				throw new Error(`Invalid lane id at rows[${rowIdx}].lanes[${laneIdx}]`);
-			}
-			if (typeof laneObj.title !== "string") {
-				throw new Error(`Invalid lane title at rows[${rowIdx}].lanes[${laneIdx}]`);
-			}
-			if (!Array.isArray(laneObj.cardIds)) {
-				throw new Error(`Invalid cardIds array at rows[${rowIdx}].lanes[${laneIdx}]`);
-			}
-
-			const cardIds: string[] = laneObj.cardIds.map((rawCardId, cardIdx) => {
-				if (typeof rawCardId !== "string") {
-					throw new Error(`Invalid cardId at rows[${rowIdx}].lanes[${laneIdx}].cardIds[${cardIdx}]`);
-				}
-				if (!Object.prototype.hasOwnProperty.call(cards, rawCardId)) {
-					throw new Error(`Lane "${laneObj.id}" references missing card "${rawCardId}"`);
-				}
-				if (referencedCardIds.has(rawCardId)) {
-					throw new Error(`Card "${rawCardId}" is referenced in multiple lanes`);
-				}
-				referencedCardIds.add(rawCardId);
-				return rawCardId;
-			});
-
-			return {
-				id: laneObj.id,
-				title: laneObj.title,
-				cardIds
-			};
-		});
-
-		return {
-			id: rowObj.id,
-			title: rowObj.title,
-			collapsed: rowObj.collapsed,
-			lanes
+		cards[cardId] = {
+			id: obj.id,
+			row,
+			col,
+			order,
+			title: obj.title,
+			image: obj.image,
+			imagePosX,
+			imagePosY,
+			typeLine: obj.typeLine,
+			description: obj.description,
+			value: obj.value
 		};
-	});
-
-	for (const cardId of Object.keys(cards)) {
-		if (!referencedCardIds.has(cardId)) {
-			throw new Error(`Card "${cardId}" is not placed in any lane`);
-		}
 	}
 
-	const rawTypeColors = assertRecord(root.typeColors, "typeColors");
-	const typeColors: Record<string, CanvasColor> = {};
-	for (const [key, value] of Object.entries(rawTypeColors)) {
-		const normalizedKey = normalizeTypeKey(key);
-		if (normalizedKey.length === 0) {
-			throw new Error("Invalid empty key in typeColors");
-		}
-		if (!isValidCanvasColor(value)) {
-			throw new Error(`Invalid color "${String(value)}" for type "${key}"`);
-		}
-		typeColors[normalizedKey] = value;
-	}
-
-	const rawView = assertRecord(root.view, "view");
-	if (typeof rawView.compact !== "boolean") {
-		throw new Error("Invalid view.compact flag");
-	}
-	if (rawView.groupBy !== "layout" && rawView.groupBy !== "type") {
-		throw new Error(`Invalid view.groupBy value: "${String(rawView.groupBy)}"`);
-	}
-	if (rawView.typeGroupMatch !== "primary" && rawView.typeGroupMatch !== "all") {
-		throw new Error(`Invalid view.typeGroupMatch value: "${String(rawView.typeGroupMatch)}"`);
-	}
+	const cellTitles = root.cellTitles === undefined ? {} : parseCellTitles(root.cellTitles);
+	const typeColors = parseTypeColors(root.typeColors);
+	const view = parseViewState(root.view);
 
 	return {
-		version: 1,
-		rows,
+		version: 3,
 		cards,
+		cellTitles,
 		typeColors,
-		view: {
-			compact: rawView.compact,
-			groupBy: rawView.groupBy,
-			typeGroupMatch: rawView.typeGroupMatch
-		}
+		view
 	};
 }
 
@@ -264,21 +261,19 @@ export function serializeDeck(deck: DeckData): string {
 	return `${JSON.stringify(deck, null, "\t")}\n`;
 }
 
-export function findRow(deck: DeckData, rowId: string): HorizontalLane {
-	const row = deck.rows.find((candidate) => candidate.id === rowId);
-	if (!row) {
-		throw new Error(`Horizontal lane "${rowId}" not found`);
-	}
-	return row;
+export function getCellTitle(deck: DeckData, row: number, col: number): string {
+	const key = cellKey(row, col);
+	return deck.cellTitles[key] ?? "";
 }
 
-export function findLane(deck: DeckData, rowId: string, laneId: string): VerticalLane {
-	const row = findRow(deck, rowId);
-	const lane = row.lanes.find((candidate) => candidate.id === laneId);
-	if (!lane) {
-		throw new Error(`Vertical lane "${laneId}" not found in horizontal lane "${rowId}"`);
+export function setCellTitle(deck: DeckData, row: number, col: number, title: string): void {
+	const key = cellKey(row, col);
+	const trimmed = title.trim();
+	if (trimmed.length === 0) {
+		delete deck.cellTitles[key];
+	} else {
+		deck.cellTitles[key] = trimmed;
 	}
-	return lane;
 }
 
 export function findCard(deck: DeckData, cardId: string): DeckCard {
@@ -289,39 +284,547 @@ export function findCard(deck: DeckData, cardId: string): DeckCard {
 	return card;
 }
 
-export function findCardLocation(
-	deck: DeckData,
-	cardId: string
-): { row: HorizontalLane; lane: VerticalLane; index: number } {
-	for (const row of deck.rows) {
-		for (const lane of row.lanes) {
-			const index = lane.cardIds.indexOf(cardId);
-			if (index !== -1) {
-				return { row, lane, index };
+export function getCardsInCell(deck: DeckData, row: number, col: number): DeckCard[] {
+	assertInteger(row, "row");
+	assertInteger(col, "col");
+	return Object.values(deck.cards)
+		.filter((card) => card.row === row && card.col === col)
+		.sort((a, b) => {
+			if (a.order !== b.order) {
+				return a.order - b.order;
 			}
-		}
-	}
-	throw new Error(`Card "${cardId}" is not located in any lane`);
+			return a.id.localeCompare(b.id);
+		});
 }
 
-export function getOrderedCardIds(deck: DeckData): string[] {
-	const ordered: string[] = [];
-	for (const row of deck.rows) {
-		for (const lane of row.lanes) {
-			for (const cardId of lane.cardIds) {
-				findCard(deck, cardId);
-				ordered.push(cardId);
-			}
+function normalizeCellOrder(deck: DeckData, row: number, col: number): void {
+	const inCell = getCardsInCell(deck, row, col);
+	inCell.forEach((card, index) => {
+		card.order = index;
+	});
+}
+
+export function getCellGroups(deck: DeckData): CellGroup[] {
+	const map = new Map<string, CellGroup>();
+
+	for (const card of Object.values(deck.cards)) {
+		const key = cellKey(card.row, card.col);
+		const existing = map.get(key);
+		if (existing) {
+			existing.cards.push(card);
+		} else {
+			map.set(key, {
+				key,
+				row: card.row,
+				col: card.col,
+				title: getCellTitle(deck, card.row, card.col),
+				cards: [card]
+			});
 		}
 	}
-	return ordered;
+
+	for (const [key, title] of Object.entries(deck.cellTitles)) {
+		if (title.trim().length === 0 || map.has(key)) {
+			continue;
+		}
+		const { row, col } = parseCellKey(key);
+		map.set(key, {
+			key,
+			row,
+			col,
+			title: title.trim(),
+			cards: []
+		});
+	}
+
+	const groups = Array.from(map.values());
+	for (const group of groups) {
+		group.cards.sort((a, b) => {
+			if (a.order !== b.order) {
+				return a.order - b.order;
+			}
+			return a.id.localeCompare(b.id);
+		});
+	}
+
+	groups.sort((a, b) => {
+		if (a.row !== b.row) {
+			return a.row - b.row;
+		}
+		return a.col - b.col;
+	});
+
+	return groups;
+}
+
+export function computeRowLayoutMetrics(
+	deck: DeckData,
+	options: RowLayoutOptions
+): RowLayoutMetrics {
+	const rowHeights = new Map<number, number>();
+	const groups = getCellGroups(deck);
+	const editingCell = options.editingTitleCell ?? null;
+
+	const registerCellHeight = (row: number, cardCount: number, hasTitle: boolean): void => {
+		const stackHeight =
+			cardCount > 0
+				? options.cardHeight + (cardCount - 1) * options.stackStep
+				: options.cardHeight;
+		const needed = options.padY + (hasTitle ? options.titleOffset : 0) + stackHeight + options.padY;
+		if (needed <= options.baseCellHeight) {
+			return;
+		}
+		const current = rowHeights.get(row) ?? options.baseCellHeight;
+		if (needed > current) {
+			rowHeights.set(row, needed);
+		}
+	};
+
+	let editingMatchedGroup = false;
+	for (const group of groups) {
+		const isEditing =
+			editingCell !== null && editingCell.row === group.row && editingCell.col === group.col;
+		if (isEditing) {
+			editingMatchedGroup = true;
+		}
+		const hasTitle = group.title.length > 0 || isEditing;
+		registerCellHeight(group.row, group.cards.length, hasTitle);
+	}
+
+	if (editingCell !== null && !editingMatchedGroup) {
+		registerCellHeight(editingCell.row, 0, true);
+	}
+
+	const customRows = Array.from(rowHeights.keys()).sort((a, b) => a - b);
+
+	const getRowHeight = (row: number): number => {
+		return rowHeights.get(row) ?? options.baseCellHeight;
+	};
+
+	const getRowTop = (row: number): number => {
+		let top = row * options.baseCellHeight;
+		if (row > 0) {
+			for (const r of customRows) {
+				if (r >= 0 && r < row) {
+					top += (rowHeights.get(r) as number) - options.baseCellHeight;
+				}
+			}
+		} else if (row < 0) {
+			for (const r of customRows) {
+				if (r >= row && r < 0) {
+					top -= (rowHeights.get(r) as number) - options.baseCellHeight;
+				}
+			}
+		}
+		return top;
+	};
+
+	const worldYToRow = (worldY: number): number => {
+		if (customRows.length === 0) {
+			return Math.floor(worldY / options.baseCellHeight);
+		}
+
+		const first = customRows[0];
+		const firstTop = getRowTop(first);
+		if (worldY < firstTop) {
+			return first + Math.floor((worldY - firstTop) / options.baseCellHeight);
+		}
+
+		const last = customRows[customRows.length - 1];
+		const afterLastTop = getRowTop(last + 1);
+		if (worldY >= afterLastTop) {
+			return last + 1 + Math.floor((worldY - afterLastTop) / options.baseCellHeight);
+		}
+
+		let lo = first;
+		let hi = last;
+		while (lo <= hi) {
+			const mid = Math.floor((lo + hi) / 2);
+			const top = getRowTop(mid);
+			const bottom = top + getRowHeight(mid);
+			if (worldY < top) {
+				hi = mid - 1;
+			} else if (worldY >= bottom) {
+				lo = mid + 1;
+			} else {
+				return mid;
+			}
+		}
+
+		throw new Error(`Unable to resolve row for world coordinate y=${worldY}`);
+	};
+
+	const getVisibleRowRange = (
+		worldTop: number,
+		worldBottom: number
+	): { startRow: number; endRow: number } => {
+		return {
+			startRow: worldYToRow(worldTop),
+			endRow: worldYToRow(worldBottom)
+		};
+	};
+
+	return {
+		getRowHeight,
+		getRowTop,
+		worldYToRow,
+		getVisibleRowRange
+	};
+}
+
+export function getOrderedCards(deck: DeckData): DeckCard[] {
+	return Object.values(deck.cards).sort((a, b) => {
+		if (a.row !== b.row) {
+			return a.row - b.row;
+		}
+		if (a.col !== b.col) {
+			return a.col - b.col;
+		}
+		if (a.order !== b.order) {
+			return a.order - b.order;
+		}
+		return a.id.localeCompare(b.id);
+	});
+}
+
+export function createCardInCell(
+	deck: DeckData,
+	row: number,
+	col: number,
+	initial: DeckCardPatch = {}
+): DeckCard {
+	assertInteger(row, "row");
+	assertInteger(col, "col");
+
+	const existing = getCardsInCell(deck, row, col);
+	const card: DeckCard = {
+		id: generateId("card"),
+		row,
+		col,
+		order: existing.length,
+		title: initial.title ?? "",
+		image: initial.image ?? "",
+		imagePosX:
+			initial.imagePosX === undefined
+				? 50
+				: assertPercentage(initial.imagePosX, "initial.imagePosX"),
+		imagePosY:
+			initial.imagePosY === undefined
+				? 50
+				: assertPercentage(initial.imagePosY, "initial.imagePosY"),
+		typeLine: initial.typeLine ?? "",
+		description: initial.description ?? "",
+		value: initial.value ?? null
+	};
+	deck.cards[card.id] = card;
+	return card;
+}
+
+export function updateCard(deck: DeckData, cardId: string, patch: DeckCardPatch): DeckCard {
+	const card = findCard(deck, cardId);
+	if (patch.title !== undefined) {
+		card.title = patch.title;
+	}
+	if (patch.image !== undefined) {
+		card.image = patch.image;
+	}
+	if (patch.imagePosX !== undefined) {
+		card.imagePosX = assertPercentage(patch.imagePosX, "patch.imagePosX");
+	}
+	if (patch.imagePosY !== undefined) {
+		card.imagePosY = assertPercentage(patch.imagePosY, "patch.imagePosY");
+	}
+	if (patch.typeLine !== undefined) {
+		card.typeLine = patch.typeLine;
+	}
+	if (patch.description !== undefined) {
+		card.description = patch.description;
+	}
+	if (patch.value !== undefined) {
+		if (patch.value !== null && !Number.isFinite(patch.value)) {
+			throw new Error(`Invalid numeric card value: ${String(patch.value)}`);
+		}
+		card.value = patch.value;
+	}
+	return card;
+}
+
+export function duplicateCard(deck: DeckData, cardId: string): DeckCard {
+	const original = findCard(deck, cardId);
+	const inCell = getCardsInCell(deck, original.row, original.col);
+	const originalIndex = inCell.findIndex((c) => c.id === cardId);
+
+	const copy: DeckCard = {
+		id: generateId("card"),
+		row: original.row,
+		col: original.col,
+		order: originalIndex + 1,
+		title: original.title,
+		image: original.image,
+		imagePosX: original.imagePosX,
+		imagePosY: original.imagePosY,
+		typeLine: original.typeLine,
+		description: original.description,
+		value: original.value
+	};
+
+	inCell.splice(originalIndex + 1, 0, copy);
+	deck.cards[copy.id] = copy;
+	inCell.forEach((c, idx) => {
+		c.order = idx;
+	});
+
+	return copy;
+}
+
+export function deleteCard(deck: DeckData, cardId: string): void {
+	const card = findCard(deck, cardId);
+	const { row, col } = card;
+	delete deck.cards[cardId];
+	normalizeCellOrder(deck, row, col);
+}
+
+export function moveCardToCell(
+	deck: DeckData,
+	cardId: string,
+	targetRow: number,
+	targetCol: number,
+	insertIndex?: number
+): void {
+	assertInteger(targetRow, "targetRow");
+	assertInteger(targetCol, "targetCol");
+	const card = findCard(deck, cardId);
+	const prevRow = card.row;
+	const prevCol = card.col;
+
+	const sameCell = prevRow === targetRow && prevCol === targetCol;
+	const targetCards = getCardsInCell(deck, targetRow, targetCol).filter(
+		(candidate) => candidate.id !== cardId
+	);
+
+	card.row = targetRow;
+	card.col = targetCol;
+
+	const index =
+		insertIndex === undefined
+			? targetCards.length
+			: Math.max(0, Math.min(insertIndex, targetCards.length));
+	targetCards.splice(index, 0, card);
+	targetCards.forEach((c, idx) => {
+		c.order = idx;
+	});
+
+	if (!sameCell) {
+		normalizeCellOrder(deck, prevRow, prevCol);
+	}
+}
+
+export function moveCardsToCell(
+	deck: DeckData,
+	cardIds: string[],
+	targetRow: number,
+	targetCol: number,
+	insertIndex?: number
+): void {
+	assertInteger(targetRow, "targetRow");
+	assertInteger(targetCol, "targetCol");
+	if (cardIds.length === 0) {
+		throw new Error("Cannot move an empty list of cards");
+	}
+
+	const uniqueIds = new Set<string>();
+	for (const cardId of cardIds) {
+		findCard(deck, cardId);
+		uniqueIds.add(cardId);
+	}
+
+	const orderedMoved = getOrderedCards(deck).filter((card) => uniqueIds.has(card.id));
+	const affectedSourceCells = new Map<string, { row: number; col: number }>();
+	for (const card of orderedMoved) {
+		if (card.row !== targetRow || card.col !== targetCol) {
+			affectedSourceCells.set(cellKey(card.row, card.col), { row: card.row, col: card.col });
+		}
+	}
+
+	const remainingInTarget = getCardsInCell(deck, targetRow, targetCol).filter(
+		(candidate) => !uniqueIds.has(candidate.id)
+	);
+
+	for (const card of orderedMoved) {
+		card.row = targetRow;
+		card.col = targetCol;
+	}
+
+	const index =
+		insertIndex === undefined
+			? remainingInTarget.length
+			: Math.max(0, Math.min(insertIndex, remainingInTarget.length));
+	remainingInTarget.splice(index, 0, ...orderedMoved);
+	remainingInTarget.forEach((card, idx) => {
+		card.order = idx;
+	});
+
+	for (const cell of affectedSourceCells.values()) {
+		normalizeCellOrder(deck, cell.row, cell.col);
+	}
+}
+
+export function moveCardsRelative(
+	deck: DeckData,
+	cardIds: string[],
+	anchorCardId: string,
+	targetRow: number,
+	targetCol: number,
+	insertIndex?: number
+): void {
+	assertInteger(targetRow, "targetRow");
+	assertInteger(targetCol, "targetCol");
+	if (cardIds.length === 0) {
+		throw new Error("Cannot move an empty list of cards");
+	}
+
+	const uniqueIds = new Set<string>();
+	for (const cardId of cardIds) {
+		findCard(deck, cardId);
+		uniqueIds.add(cardId);
+	}
+	if (!uniqueIds.has(anchorCardId)) {
+		throw new Error(`Anchor card "${anchorCardId}" must be included in cardIds`);
+	}
+
+	const orderedMoved = getOrderedCards(deck).filter((card) => uniqueIds.has(card.id));
+	const anchor = findCard(deck, anchorCardId);
+	const allInSameCell = orderedMoved.every(
+		(card) => card.row === anchor.row && card.col === anchor.col
+	);
+
+	if (allInSameCell && insertIndex !== undefined) {
+		moveCardsToCell(deck, cardIds, targetRow, targetCol, insertIndex);
+		return;
+	}
+
+	const deltaRow = targetRow - anchor.row;
+	const deltaCol = targetCol - anchor.col;
+	if (deltaRow === 0 && deltaCol === 0) {
+		return;
+	}
+
+	const affectedSourceCells = new Map<string, { row: number; col: number }>();
+	const destinationBuckets = new Map<string, { row: number; col: number; cards: DeckCard[] }>();
+
+	for (const card of orderedMoved) {
+		affectedSourceCells.set(cellKey(card.row, card.col), { row: card.row, col: card.col });
+		const destRow = card.row + deltaRow;
+		const destCol = card.col + deltaCol;
+		const destKey = cellKey(destRow, destCol);
+		const bucket = destinationBuckets.get(destKey);
+		if (bucket) {
+			bucket.cards.push(card);
+		} else {
+			destinationBuckets.set(destKey, { row: destRow, col: destCol, cards: [card] });
+		}
+	}
+
+	const unmovedByDest = new Map<string, DeckCard[]>();
+	for (const [destKey, bucket] of destinationBuckets.entries()) {
+		unmovedByDest.set(
+			destKey,
+			getCardsInCell(deck, bucket.row, bucket.col).filter((candidate) => !uniqueIds.has(candidate.id))
+		);
+	}
+
+	for (const [destKey, bucket] of destinationBuckets.entries()) {
+		const combined = [...(unmovedByDest.get(destKey) as DeckCard[]), ...bucket.cards];
+		for (const card of bucket.cards) {
+			card.row = bucket.row;
+			card.col = bucket.col;
+		}
+		combined.forEach((card, idx) => {
+			card.order = idx;
+		});
+	}
+
+	for (const [sourceKey, cell] of affectedSourceCells.entries()) {
+		if (!destinationBuckets.has(sourceKey)) {
+			normalizeCellOrder(deck, cell.row, cell.col);
+		}
+	}
+}
+
+export function groupCardsInFirstCell(deck: DeckData, cardIds: string[]): void {
+	if (cardIds.length === 0) {
+		throw new Error("Cannot group an empty list of cards");
+	}
+
+	const uniqueIds = new Set<string>();
+	for (const cardId of cardIds) {
+		findCard(deck, cardId);
+		uniqueIds.add(cardId);
+	}
+
+	const orderedSelected = getOrderedCards(deck).filter((card) => uniqueIds.has(card.id));
+	const firstCard = orderedSelected[0];
+	const targetRow = firstCard.row;
+	const targetCol = firstCard.col;
+
+	const cellCards = getCardsInCell(deck, targetRow, targetCol);
+	let insertIndex = 0;
+	for (const candidate of cellCards) {
+		if (candidate.id === firstCard.id) {
+			break;
+		}
+		if (!uniqueIds.has(candidate.id)) {
+			insertIndex += 1;
+		}
+	}
+
+	moveCardsToCell(deck, cardIds, targetRow, targetCol, insertIndex);
+}
+
+export function spreadCardsRight(deck: DeckData, cardIds: string[]): void {
+	if (cardIds.length === 0) {
+		throw new Error("Cannot spread an empty list of cards");
+	}
+
+	const uniqueIds = new Set<string>();
+	for (const cardId of cardIds) {
+		findCard(deck, cardId);
+		uniqueIds.add(cardId);
+	}
+
+	const ordered = getOrderedCards(deck).filter((card) => uniqueIds.has(card.id));
+	if (ordered.length <= 1) {
+		return;
+	}
+
+	const startRow = ordered[0].row;
+	const startCol = ordered[0].col;
+	const affectedSourceCells = new Map<string, { row: number; col: number }>();
+
+	for (let i = 1; i < ordered.length; i += 1) {
+		const card = ordered[i];
+		const targetCol = startCol + i;
+		if (card.row === startRow && card.col === targetCol) {
+			continue;
+		}
+		affectedSourceCells.set(cellKey(card.row, card.col), { row: card.row, col: card.col });
+		const targetExisting = getCardsInCell(deck, startRow, targetCol).filter(
+			(candidate) => candidate.id !== card.id
+		);
+		card.row = startRow;
+		card.col = targetCol;
+		card.order = targetExisting.length;
+	}
+
+	for (const cell of affectedSourceCells.values()) {
+		normalizeCellOrder(deck, cell.row, cell.col);
+	}
 }
 
 export function collectDeckTypes(deck: DeckData): DeckTypeSummary[] {
 	const map = new Map<string, { label: string; count: number }>();
 
-	for (const cardId of getOrderedCardIds(deck)) {
-		const card = findCard(deck, cardId);
+	for (const card of getOrderedCards(deck)) {
 		const types = parseTypeLine(card.typeLine);
 		for (const label of types) {
 			const key = normalizeTypeKey(label);
@@ -368,23 +871,21 @@ export function buildTypeGroupLanes(deck: DeckData): TypeGroupLane[] {
 		}
 	};
 
-	for (const cardId of getOrderedCardIds(deck)) {
-		const card = findCard(deck, cardId);
+	for (const card of getOrderedCards(deck)) {
 		const types = parseTypeLine(card.typeLine);
-
 		if (types.length === 0) {
-			untypedCardIds.push(cardId);
+			untypedCardIds.push(card.id);
 			continue;
 		}
 
 		if (deck.view.typeGroupMatch === "all") {
 			for (const label of types) {
-				addCardToTypeLane(label, cardId);
+				addCardToTypeLane(label, card.id);
 			}
 		} else {
 			const firstColored = getFirstColoredType(card, deck.typeColors);
 			const primaryLabel = firstColored ? firstColored.label : types[0];
-			addCardToTypeLane(primaryLabel, cardId);
+			addCardToTypeLane(primaryLabel, card.id);
 		}
 	}
 
@@ -402,203 +903,6 @@ export function buildTypeGroupLanes(deck: DeckData): TypeGroupLane[] {
 	}
 
 	return lanes;
-}
-
-export function getDeckStats(deck: DeckData): DeckStats {
-	const cardIds = getOrderedCardIds(deck);
-	let totalValue = 0;
-	let valuedCardCount = 0;
-
-	for (const cardId of cardIds) {
-		const card = findCard(deck, cardId);
-		if (card.value !== null) {
-			totalValue += card.value;
-			valuedCardCount += 1;
-		}
-	}
-
-	return {
-		cardCount: cardIds.length,
-		totalValue,
-		valuedCardCount
-	};
-}
-
-export function addHorizontalLane(deck: DeckData, title: string): HorizontalLane {
-	const newRow: HorizontalLane = {
-		id: generateId("row"),
-		title,
-		collapsed: false,
-		lanes: [
-			{
-				id: generateId("lane"),
-				title: "Lane 1",
-				cardIds: []
-			}
-		]
-	};
-	deck.rows.push(newRow);
-	return newRow;
-}
-
-export function deleteHorizontalLane(deck: DeckData, rowId: string): void {
-	const index = deck.rows.findIndex((row) => row.id === rowId);
-	if (index === -1) {
-		throw new Error(`Horizontal lane "${rowId}" not found`);
-	}
-	const [removed] = deck.rows.splice(index, 1);
-	for (const lane of removed.lanes) {
-		for (const cardId of lane.cardIds) {
-			delete deck.cards[cardId];
-		}
-	}
-}
-
-export function reorderHorizontalLane(
-	deck: DeckData,
-	sourceRowId: string,
-	targetIndex: number
-): void {
-	const sourceIndex = deck.rows.findIndex((row) => row.id === sourceRowId);
-	if (sourceIndex === -1) {
-		throw new Error(`Horizontal lane "${sourceRowId}" not found`);
-	}
-	const clampedTarget = Math.max(0, Math.min(targetIndex, deck.rows.length));
-	const [moved] = deck.rows.splice(sourceIndex, 1);
-	const adjustedIndex = sourceIndex < clampedTarget ? clampedTarget - 1 : clampedTarget;
-	deck.rows.splice(adjustedIndex, 0, moved);
-}
-
-export function addVerticalLane(deck: DeckData, rowId: string, title: string): VerticalLane {
-	const row = findRow(deck, rowId);
-	const newLane: VerticalLane = {
-		id: generateId("lane"),
-		title,
-		cardIds: []
-	};
-	row.lanes.push(newLane);
-	return newLane;
-}
-
-export function deleteVerticalLane(deck: DeckData, rowId: string, laneId: string): void {
-	const row = findRow(deck, rowId);
-	const index = row.lanes.findIndex((lane) => lane.id === laneId);
-	if (index === -1) {
-		throw new Error(`Vertical lane "${laneId}" not found in horizontal lane "${rowId}"`);
-	}
-	const [removed] = row.lanes.splice(index, 1);
-	for (const cardId of removed.cardIds) {
-		delete deck.cards[cardId];
-	}
-}
-
-export function moveVerticalLane(
-	deck: DeckData,
-	sourceRowId: string,
-	laneId: string,
-	targetRowId: string,
-	targetIndex: number
-): void {
-	const sourceRow = findRow(deck, sourceRowId);
-	const targetRow = findRow(deck, targetRowId);
-	const sourceIndex = sourceRow.lanes.findIndex((lane) => lane.id === laneId);
-	if (sourceIndex === -1) {
-		throw new Error(`Vertical lane "${laneId}" not found in horizontal lane "${sourceRowId}"`);
-	}
-
-	const [moved] = sourceRow.lanes.splice(sourceIndex, 1);
-	let insertionIndex = Math.max(0, Math.min(targetIndex, targetRow.lanes.length));
-	if (sourceRowId === targetRowId && sourceIndex < targetIndex) {
-		insertionIndex = Math.max(0, Math.min(targetIndex - 1, targetRow.lanes.length));
-	}
-	targetRow.lanes.splice(insertionIndex, 0, moved);
-}
-
-export function createCardInLane(
-	deck: DeckData,
-	rowId: string,
-	laneId: string,
-	input: DeckCardInput,
-	insertIndex?: number
-): DeckCard {
-	const lane = findLane(deck, rowId, laneId);
-	const card: DeckCard = {
-		id: generateId("card"),
-		title: input.title,
-		image: input.image,
-		typeLine: input.typeLine,
-		description: input.description,
-		value: input.value
-	};
-	deck.cards[card.id] = card;
-
-	if (insertIndex === undefined) {
-		lane.cardIds.push(card.id);
-	} else {
-		const clamped = Math.max(0, Math.min(insertIndex, lane.cardIds.length));
-		lane.cardIds.splice(clamped, 0, card.id);
-	}
-
-	return card;
-}
-
-export function updateCard(
-	deck: DeckData,
-	cardId: string,
-	input: DeckCardInput
-): DeckCard {
-	const card = findCard(deck, cardId);
-	card.title = input.title;
-	card.image = input.image;
-	card.typeLine = input.typeLine;
-	card.description = input.description;
-	card.value = input.value;
-	return card;
-}
-
-export function duplicateCard(deck: DeckData, cardId: string): DeckCard {
-	const original = findCard(deck, cardId);
-	const location = findCardLocation(deck, cardId);
-	return createCardInLane(
-		deck,
-		location.row.id,
-		location.lane.id,
-		{
-			title: original.title,
-			image: original.image,
-			typeLine: original.typeLine,
-			description: original.description,
-			value: original.value
-		},
-		location.index + 1
-	);
-}
-
-export function deleteCard(deck: DeckData, cardId: string): void {
-	findCard(deck, cardId);
-	const location = findCardLocation(deck, cardId);
-	location.lane.cardIds.splice(location.index, 1);
-	delete deck.cards[cardId];
-}
-
-export function moveCard(
-	deck: DeckData,
-	cardId: string,
-	targetRowId: string,
-	targetLaneId: string,
-	targetIndex: number
-): void {
-	findCard(deck, cardId);
-	const source = findCardLocation(deck, cardId);
-	const targetLane = findLane(deck, targetRowId, targetLaneId);
-
-	source.lane.cardIds.splice(source.index, 1);
-
-	let insertionIndex = Math.max(0, Math.min(targetIndex, targetLane.cardIds.length));
-	if (source.lane.id === targetLane.id && source.index < targetIndex) {
-		insertionIndex = Math.max(0, Math.min(targetIndex - 1, targetLane.cardIds.length));
-	}
-	targetLane.cardIds.splice(insertionIndex, 0, cardId);
 }
 
 export function setTypeColor(
@@ -656,9 +960,10 @@ export function reassignCardTypeForGroupDrop(
 	}
 
 	if (normalizedSource === null) {
-		card.typeLine = card.typeLine.trim().length === 0
-			? targetTypeLabel
-			: `${targetTypeLabel} ${card.typeLine.trim()}`;
+		card.typeLine =
+			card.typeLine.trim().length === 0
+				? targetTypeLabel
+				: `${targetTypeLabel} ${card.typeLine.trim()}`;
 		return;
 	}
 
