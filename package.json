@@ -1,6 +1,6 @@
 {
 	"name": "obsidian-deck-builder",
-	"version": "1.0.0",
+	"version": "1.0.1",
 	"description": "Obsidian plugin for building TCG-style decks across flexible horizontal and vertical lanes.",
 	"main": "main.js",
 	"scripts": {

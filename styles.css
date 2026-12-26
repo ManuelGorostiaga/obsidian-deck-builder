@@ -20,6 +20,11 @@
 	overflow: hidden;
 	cursor: default;
 	background-color: var(--background-primary);
+	touch-action: none;
+	user-select: none;
+	-webkit-user-select: none;
+	-webkit-touch-callout: none;
+	-webkit-tap-highlight-color: transparent;
 }
 
 .deck-grid-row-lines {
@@ -273,8 +278,8 @@
 }
 
 .deck-types-popover {
-	min-width: 360px;
-	max-width: min(460px, 90vw);
+	min-width: min(360px, calc(100vw - 24px));
+	max-width: min(460px, calc(100vw - 24px));
 	max-height: 70vh;
 	display: flex;
 	flex-direction: column;
@@ -346,6 +351,7 @@
 	gap: 4px;
 	overflow-y: auto;
 	padding: 2px 0;
+	touch-action: pan-y;
 }
 
 .deck-types-empty {
@@ -947,6 +953,7 @@
 	white-space: pre-wrap;
 	word-break: break-word;
 	box-sizing: border-box;
+	touch-action: pan-y;
 }
 
 .deck-editable-zone {
@@ -1120,6 +1127,60 @@
 .deck-card-action-btn svg {
 	width: 12px;
 	height: 12px;
+}
+
+.deck-inline-input,
+.deck-inline-textarea,
+.deck-cell-title-input {
+	user-select: text;
+	-webkit-user-select: text;
+}
+
+.deck-touch-drag-ghost {
+	position: fixed;
+	pointer-events: none;
+	z-index: 9999;
+	transform: translate(-50%, -130%);
+	padding: 6px 12px;
+	border-radius: var(--radius-s);
+	border: 1.5px solid var(--interactive-accent);
+	background-color: var(--background-primary);
+	color: var(--text-normal);
+	font-size: var(--font-ui-small);
+	font-weight: 600;
+	white-space: nowrap;
+	box-shadow: var(--shadow-l);
+}
+
+@media (pointer: coarse) {
+	.deck-card.is-selected .deck-card-actions {
+		opacity: 1;
+		pointer-events: auto;
+	}
+
+	.deck-card.is-selected .deck-art-clear-btn {
+		opacity: 1;
+	}
+
+	.deck-card-action-btn {
+		width: 28px;
+		height: 28px;
+	}
+
+	.deck-card-action-btn svg {
+		width: 14px;
+		height: 14px;
+	}
+
+	.deck-art-clear-btn,
+	.deck-art-recenter-btn {
+		width: 28px;
+		height: 28px;
+	}
+
+	.deck-floating-btn {
+		min-height: 36px;
+	}
 }
 
 .deck-hover-preview {

@@ -5,6 +5,7 @@ import { DeckHistory } from "../src/deck-history";
 import {
 	buildTypeGroupLanes,
 	collectDeckTypes,
+	computePinchCamera,
 	computeRowLayoutMetrics,
 	createCardInCell,
 	createDefaultDeck,
@@ -548,4 +549,28 @@ test("DeckHistory supports reset, dedup, undo/redo, redo clearing, maxEntries, a
 	assert.equal(history.canUndo(), false);
 	assert.equal(history.canRedo(), false);
 	assert.equal(history.record("fresh"), false);
+});
+
+test("computePinchCamera zooms around anchor, clamps bounds, and validates inputs", () => {
+	const zoomedIn = computePinchCamera(100, 200, 1, 50, 40, 200, 160, 0.35, 1.6);
+	assert.equal(zoomedIn.zoom, 1.6);
+	assert.equal(zoomedIn.panX + 50 * zoomedIn.zoom, 200);
+	assert.equal(zoomedIn.panY + 40 * zoomedIn.zoom, 160);
+
+	const zoomedOut = computePinchCamera(200, 50, 1, 100, 80, 150, 120, 0.35, 1.6);
+	assert.equal(zoomedOut.zoom, 0.35);
+	assert.equal(zoomedOut.panX + 100 * zoomedOut.zoom, 150);
+	assert.equal(zoomedOut.panY + 80 * zoomedOut.zoom, 120);
+
+	const midZoom = computePinchCamera(100, 150, 0.8, 20, -10, 300, 250, 0.35, 1.6);
+	assert.ok(Math.abs(midZoom.zoom - 1.2) < 1e-9);
+	assert.ok(Math.abs(midZoom.panX + 20 * midZoom.zoom - 300) < 1e-9);
+	assert.ok(Math.abs(midZoom.panY + -10 * midZoom.zoom - 250) < 1e-9);
+
+	assert.throws(() => computePinchCamera(0, 100, 1, 0, 0, 0, 0, 0.35, 1.6), /Invalid startDist/);
+	assert.throws(() => computePinchCamera(100, -5, 1, 0, 0, 0, 0, 0.35, 1.6), /Invalid currentDist/);
+	assert.throws(() => computePinchCamera(100, 100, 0, 0, 0, 0, 0, 0.35, 1.6), /Invalid startZoom/);
+	assert.throws(() => computePinchCamera(100, 100, 1, 0, 0, 0, 0, 0, 1.6), /Invalid minZoom/);
+	assert.throws(() => computePinchCamera(100, 100, 1, 0, 0, 0, 0, 1, 0), /Invalid maxZoom/);
+	assert.throws(() => computePinchCamera(100, 100, 1, 0, 0, 0, 0, 2, 1), /exceeds maxZoom/);
 });

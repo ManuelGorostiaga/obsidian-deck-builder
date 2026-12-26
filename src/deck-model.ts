@@ -979,3 +979,41 @@ export function reassignCardTypeForGroupDrop(
 
 	card.typeLine = replaced ? updatedTokens.join(" ") : `${targetTypeLabel} ${card.typeLine.trim()}`;
 }
+
+export function computePinchCamera(
+	startDist: number,
+	currentDist: number,
+	startZoom: number,
+	worldAnchorX: number,
+	worldAnchorY: number,
+	currentMidX: number,
+	currentMidY: number,
+	minZoom: number,
+	maxZoom: number
+): { zoom: number; panX: number; panY: number } {
+	if (!Number.isFinite(startDist) || startDist <= 0) {
+		throw new Error(`Invalid startDist for pinch camera: ${String(startDist)}`);
+	}
+	if (!Number.isFinite(currentDist) || currentDist <= 0) {
+		throw new Error(`Invalid currentDist for pinch camera: ${String(currentDist)}`);
+	}
+	if (!Number.isFinite(startZoom) || startZoom <= 0) {
+		throw new Error(`Invalid startZoom for pinch camera: ${String(startZoom)}`);
+	}
+	if (!Number.isFinite(minZoom) || minZoom <= 0) {
+		throw new Error(`Invalid minZoom for pinch camera: ${String(minZoom)}`);
+	}
+	if (!Number.isFinite(maxZoom) || maxZoom <= 0) {
+		throw new Error(`Invalid maxZoom for pinch camera: ${String(maxZoom)}`);
+	}
+	if (minZoom > maxZoom) {
+		throw new Error(`Invalid zoom bounds: minZoom (${minZoom}) exceeds maxZoom (${maxZoom})`);
+	}
+
+	const zoom = Math.max(minZoom, Math.min(maxZoom, startZoom * (currentDist / startDist)));
+	return {
+		zoom,
+		panX: currentMidX - worldAnchorX * zoom,
+		panY: currentMidY - worldAnchorY * zoom
+	};
+}

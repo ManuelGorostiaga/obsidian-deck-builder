@@ -568,6 +568,64 @@ export function renderDeckCard(
 					document.addEventListener("mouseup", handleMouseUp);
 				});
 
+				artBox.addEventListener(
+					"touchstart",
+					(event: TouchEvent) => {
+						if (event.touches.length !== 1) {
+							return;
+						}
+						const target = event.target as HTMLElement | null;
+						if (target?.closest(".deck-art-recenter-controls")) {
+							return;
+						}
+						event.preventDefault();
+						event.stopPropagation();
+
+						const rect = artBox.getBoundingClientRect();
+						if (rect.width <= 0 || rect.height <= 0) {
+							return;
+						}
+
+						const touch = event.touches[0];
+						const startX = touch.clientX;
+						const startY = touch.clientY;
+						const originPosX = card.imagePosX;
+						const originPosY = card.imagePosY;
+						let currentPosX = originPosX;
+						let currentPosY = originPosY;
+
+						artBox.addClass("is-dragging-image");
+
+						const handleTouchMove = (moveEvent: TouchEvent): void => {
+							if (moveEvent.touches.length !== 1) {
+								return;
+							}
+							moveEvent.preventDefault();
+							const moveTouch = moveEvent.touches[0];
+							const dx = moveTouch.clientX - startX;
+							const dy = moveTouch.clientY - startY;
+							const rawX = originPosX - (dx / rect.width) * 100;
+							const rawY = originPosY - (dy / rect.height) * 100;
+							currentPosX = Math.round(Math.max(0, Math.min(100, rawX)) * 10) / 10;
+							currentPosY = Math.round(Math.max(0, Math.min(100, rawY)) * 10) / 10;
+							artImg.style.objectPosition = `${currentPosX}% ${currentPosY}%`;
+						};
+
+						const handleTouchEnd = (): void => {
+							document.removeEventListener("touchmove", handleTouchMove);
+							document.removeEventListener("touchend", handleTouchEnd);
+							document.removeEventListener("touchcancel", handleTouchEnd);
+							artBox.removeClass("is-dragging-image");
+							options.onUpdateImagePosition?.(card.id, currentPosX, currentPosY);
+						};
+
+						document.addEventListener("touchmove", handleTouchMove, { passive: false });
+						document.addEventListener("touchend", handleTouchEnd);
+						document.addEventListener("touchcancel", handleTouchEnd);
+					},
+					{ passive: false }
+				);
+
 				const recenterControls = artBox.createDiv({ cls: "deck-art-recenter-controls" });
 				const resetBtn = recenterControls.createEl("button", {
 					cls: "deck-art-recenter-btn",

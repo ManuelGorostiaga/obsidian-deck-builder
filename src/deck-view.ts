@@ -6,6 +6,7 @@ import { DeckHistory } from "./deck-history";
 import {
 	buildTypeGroupLanes,
 	collectDeckTypes,
+	computePinchCamera,
 	computeRowLayoutMetrics,
 	createCardInCell,
 	deleteCard,
@@ -47,6 +48,7 @@ import {
 } from "./types";
 
 type ActivePopover = "view" | "types" | null;
+type TouchMode = "none" | "pending" | "pan" | "pinch" | "card-drag";
 
 interface EditingTarget {
 	cardId: string;
@@ -81,6 +83,8 @@ const MIN_ZOOM = 0.35;
 const MAX_ZOOM = 1.6;
 const PAN_DRAG_THRESHOLD = 5;
 const GRID_CROSS_HALF = 5;
+const TOUCH_LONG_PRESS_MS = 380;
+const TOUCH_DRAG_THRESHOLD = 8;
 
 export class DeckView extends TextFileView {
 	private deck: DeckData | null = null;
@@ -113,6 +117,26 @@ export class DeckView extends TextFileView {
 	private boxAdditive = false;
 	private boxBaseSelection: Set<string> = new Set();
 	private editActiveOnPointerDown = false;
+
+	private touchMode: TouchMode = "none";
+	private touchStartClientX = 0;
+	private touchStartClientY = 0;
+	private touchLastClientX = 0;
+	private touchLastClientY = 0;
+	private touchPanOriginX = 0;
+	private touchPanOriginY = 0;
+	private touchPinchStartDist = 0;
+	private touchPinchStartZoom = 1;
+	private touchPinchWorldX = 0;
+	private touchPinchWorldY = 0;
+	private touchLongPressTimer: number | null = null;
+	private touchTargetCardId: string | null = null;
+	private touchTargetSourceTypeKey: string | null = null;
+	private touchDidLongPress = false;
+	private touchEditActiveOnStart = false;
+	private touchStartedOnEmptyCanvas = false;
+	private touchDragGhostEl: HTMLElement | null = null;
+	private lastTouchEndTime = 0;
 
 	private viewportEl: HTMLElement | null = null;
 	private rowLinesLayerEl: HTMLElement | null = null;
@@ -196,6 +220,10 @@ export class DeckView extends TextFileView {
 				this.isPanning = false;
 				this.didPanMove = false;
 				this.viewportEl?.removeClass("is-panning");
+				return;
+			}
+
+			if (Date.now() - this.lastTouchEndTime < 500) {
 				return;
 			}
 
@@ -358,6 +386,7 @@ export class DeckView extends TextFileView {
 	async onClose(): Promise<void> {
 		this.disconnectResizeObserver();
 		this.hideHoverPreview();
+		this.resetTouchState();
 	}
 
 	getViewData(): string {
@@ -395,6 +424,7 @@ export class DeckView extends TextFileView {
 	clear(): void {
 		this.disconnectResizeObserver();
 		this.hideHoverPreview();
+		this.resetTouchState();
 		this.deck = null;
 		this.history.reset(null);
 		this.loadError = null;
@@ -497,9 +527,12 @@ export class DeckView extends TextFileView {
 		this.commitChanges();
 	}
 
-	private openCardContextMenu(event: MouseEvent, card: DeckCard): void {
-		event.preventDefault();
-		event.stopPropagation();
+	private openCardContextMenuAt(
+		x: number,
+		y: number,
+		card: DeckCard,
+		mouseEvent?: MouseEvent
+	): void {
 		this.hideHoverPreview();
 
 		const deck = this.requireDeck();
@@ -587,7 +620,545 @@ export class DeckView extends TextFileView {
 				});
 		});
 
-		menu.showAtMouseEvent(event);
+		if (mouseEvent) {
+			menu.showAtMouseEvent(mouseEvent);
+		} else {
+			menu.showAtPosition({ x, y });
+		}
+	}
+
+	private openEmptyCellContextMenuAt(x: number, y: number): void {
+		const deck = this.requireDeck();
+		const cell = this.screenToCell(x, y);
+		const menu = new Menu();
+		let hasLayoutActions = false;
+
+		if (deck.view.groupBy === "layout") {
+			hasLayoutActions = true;
+			menu.addItem((item) => {
+				item
+					.setTitle("New card")
+					.setIcon("plus")
+					.onClick(() => {
+						this.createEmptyCardAtCell(cell.row, cell.col);
+					});
+			});
+			menu.addItem((item) => {
+				item
+					.setTitle("Edit cell title")
+					.setIcon("pencil")
+					.onClick(() => {
+						this.editingTarget = null;
+						this.editingCellTitle = { row: cell.row, col: cell.col };
+						this.hideHoverCell();
+						this.hideCellPencil();
+						this.render();
+					});
+			});
+		}
+
+		const canUndo = this.history.canUndo();
+		const canRedo = this.history.canRedo();
+		if (canUndo || canRedo) {
+			if (hasLayoutActions) {
+				menu.addSeparator();
+			}
+			if (canUndo) {
+				menu.addItem((item) => {
+					item
+						.setTitle("Undo")
+						.setIcon("undo-2")
+						.onClick(() => {
+							this.undo();
+						});
+				});
+			}
+			if (canRedo) {
+				menu.addItem((item) => {
+					item
+						.setTitle("Redo")
+						.setIcon("redo-2")
+						.onClick(() => {
+							this.redo();
+						});
+				});
+			}
+		}
+
+		if (hasLayoutActions || canUndo || canRedo) {
+			menu.showAtPosition({ x, y });
+		}
+	}
+
+	private clearTouchLongPressTimer(): void {
+		if (this.touchLongPressTimer !== null) {
+			window.clearTimeout(this.touchLongPressTimer);
+			this.touchLongPressTimer = null;
+		}
+	}
+
+	private cleanupTouchDragVisuals(): void {
+		if (this.touchDragGhostEl) {
+			this.touchDragGhostEl.remove();
+			this.touchDragGhostEl = null;
+		}
+		this.hideHoverCell();
+		this.clearDropHighlights();
+		this.contentEl.querySelectorAll(".deck-card.is-dragging").forEach((el) => {
+			el.removeClass("is-dragging");
+		});
+	}
+
+	private resetTouchState(): void {
+		this.clearTouchLongPressTimer();
+		this.cleanupTouchDragVisuals();
+		this.touchMode = "none";
+		this.touchTargetCardId = null;
+		this.touchTargetSourceTypeKey = null;
+		this.touchDidLongPress = false;
+		this.touchEditActiveOnStart = false;
+		this.touchStartedOnEmptyCanvas = false;
+		this.dragPayload = null;
+		this.viewportEl?.removeClass("is-panning");
+	}
+
+	private showTouchDragGhost(clientX: number, clientY: number, label: string, count: number): void {
+		if (this.touchDragGhostEl) {
+			this.touchDragGhostEl.remove();
+		}
+		const text = count > 1 ? `${count} cards` : label;
+		const ghost = document.body.createDiv({ cls: "deck-touch-drag-ghost", text });
+		ghost.style.left = `${clientX}px`;
+		ghost.style.top = `${clientY}px`;
+		this.touchDragGhostEl = ghost;
+	}
+
+	private updateTouchDropHighlight(clientX: number, clientY: number, deck: DeckData): void {
+		this.clearDropHighlights();
+		this.hideHoverCell();
+
+		const elements = document.elementsFromPoint(clientX, clientY);
+		if (
+			elements.some(
+				(el) => el.closest(".deck-floating-controls") || el.closest(".deck-popover")
+			)
+		) {
+			return;
+		}
+
+		if (deck.view.groupBy === "layout") {
+			const stackEl = elements.find((el) =>
+				el.matches(".deck-stack[data-row][data-col]")
+			) as HTMLElement | undefined;
+			if (stackEl) {
+				stackEl.addClass("is-stack-drop-target");
+				return;
+			}
+			const cell = this.screenToCell(clientX, clientY);
+			this.positionHoverCell(cell.row, cell.col, true);
+			return;
+		}
+
+		const typeColEl = elements.find((el) =>
+			el.matches(".deck-type-column[data-type-key]")
+		) as HTMLElement | undefined;
+		if (typeColEl) {
+			typeColEl.addClass("is-type-col-drop-target");
+		}
+	}
+
+	private bindTouchInteractions(viewportEl: HTMLElement, deck: DeckData): void {
+		const getTouchDistance = (t0: Touch, t1: Touch): number => {
+			return Math.hypot(t1.clientX - t0.clientX, t1.clientY - t0.clientY);
+		};
+
+		viewportEl.addEventListener(
+			"touchstart",
+			(event: TouchEvent) => {
+				const target = event.target as HTMLElement | null;
+				if (!target) {
+					return;
+				}
+				if (
+					target.closest(".deck-floating-controls") ||
+					target.closest(".deck-popover") ||
+					target.closest(".deck-cell-pencil-btn") ||
+					target.closest(".deck-cell-title-input") ||
+					target.closest(".deck-tcg-art.is-recentering") ||
+					this.isInputFocused(target)
+				) {
+					return;
+				}
+
+				if (event.touches.length === 2) {
+					event.preventDefault();
+					this.clearTouchLongPressTimer();
+					this.cleanupTouchDragVisuals();
+					this.dragPayload = null;
+					this.hideHoverCell();
+					this.hideCellPencil();
+
+					const t0 = event.touches[0];
+					const t1 = event.touches[1];
+					const dist = getTouchDistance(t0, t1);
+					if (dist < 1) {
+						return;
+					}
+					const rect = viewportEl.getBoundingClientRect();
+					const midX = (t0.clientX + t1.clientX) / 2 - rect.left;
+					const midY = (t0.clientY + t1.clientY) / 2 - rect.top;
+
+					this.touchMode = "pinch";
+					this.touchPinchStartDist = dist;
+					this.touchPinchStartZoom = this.zoom;
+					this.touchPinchWorldX = (midX - this.panX) / this.zoom;
+					this.touchPinchWorldY = (midY - this.panY) / this.zoom;
+					return;
+				}
+
+				if (event.touches.length !== 1) {
+					return;
+				}
+
+				const scrollableDesc = target.closest<HTMLElement>(".deck-tcg-description");
+				if (scrollableDesc && scrollableDesc.scrollHeight > scrollableDesc.clientHeight) {
+					return;
+				}
+
+				const touch = event.touches[0];
+				this.clearTouchLongPressTimer();
+				this.touchMode = "pending";
+				this.touchStartClientX = touch.clientX;
+				this.touchStartClientY = touch.clientY;
+				this.touchLastClientX = touch.clientX;
+				this.touchLastClientY = touch.clientY;
+				this.touchPanOriginX = this.panX;
+				this.touchPanOriginY = this.panY;
+				this.touchDidLongPress = false;
+				this.touchEditActiveOnStart =
+					this.editingTarget !== null ||
+					this.editingCellTitle !== null ||
+					this.activePopover !== null ||
+					this.selectedCardIds.size > 0;
+
+				const insideInteractiveSub =
+					target.closest(".deck-card-action-btn") !== null ||
+					target.closest(".deck-art-clear-btn") !== null ||
+					target.closest(".deck-cell-title-label") !== null ||
+					target.closest(".deck-type-column-header") !== null;
+				if (insideInteractiveSub) {
+					this.touchTargetCardId = null;
+					this.touchTargetSourceTypeKey = null;
+					this.touchStartedOnEmptyCanvas = false;
+					return;
+				}
+
+				const cardEl = target.closest<HTMLElement>(".deck-card[data-card-id]");
+				if (cardEl && cardEl.dataset.cardId) {
+					const cardId = cardEl.dataset.cardId;
+					const sourceTypeKey =
+						cardEl.closest<HTMLElement>(".deck-type-column")?.dataset.typeKey ?? null;
+					this.touchTargetCardId = cardId;
+					this.touchTargetSourceTypeKey = sourceTypeKey;
+					this.touchStartedOnEmptyCanvas = false;
+
+					this.touchLongPressTimer = window.setTimeout(() => {
+						this.touchLongPressTimer = null;
+						if (this.touchMode !== "pending" || !this.deck || !this.deck.cards[cardId]) {
+							return;
+						}
+						this.touchDidLongPress = true;
+						this.touchMode = "card-drag";
+						this.hideHoverPreview();
+						this.hideHoverCell();
+						this.hideCellPencil();
+
+						let dragIds: string[];
+						if (this.selectedCardIds.has(cardId) && this.selectedCardIds.size > 1) {
+							dragIds = getOrderedCards(this.deck)
+								.filter((candidate) => this.selectedCardIds.has(candidate.id))
+								.map((candidate) => candidate.id);
+						} else {
+							this.selectedCardIds = new Set([cardId]);
+							this.worldEl
+								?.querySelectorAll<HTMLElement>(".deck-card[data-card-id]")
+								.forEach((el) => {
+									el.toggleClass("is-selected", el.dataset.cardId === cardId);
+								});
+							dragIds = [cardId];
+						}
+
+						this.dragPayload = {
+							cardIds: dragIds,
+							anchorCardId: cardId,
+							sourceTypeKey
+						};
+						const dragSet = new Set(dragIds);
+						this.worldEl
+							?.querySelectorAll<HTMLElement>(".deck-card[data-card-id]")
+							.forEach((el) => {
+								if (el.dataset.cardId && dragSet.has(el.dataset.cardId)) {
+									el.addClass("is-dragging");
+								}
+							});
+
+						this.showTouchDragGhost(
+							this.touchLastClientX,
+							this.touchLastClientY,
+							this.deck.cards[cardId].title.trim() || "Card",
+							dragIds.length
+						);
+						navigator.vibrate?.(15);
+						this.updateTouchDropHighlight(
+							this.touchLastClientX,
+							this.touchLastClientY,
+							this.deck
+						);
+					}, TOUCH_LONG_PRESS_MS);
+					return;
+				}
+
+				this.touchTargetCardId = null;
+				this.touchTargetSourceTypeKey = null;
+				this.touchStartedOnEmptyCanvas = true;
+
+				this.touchLongPressTimer = window.setTimeout(() => {
+					this.touchLongPressTimer = null;
+					if (this.touchMode !== "pending") {
+						return;
+					}
+					this.touchDidLongPress = true;
+					this.touchMode = "none";
+					navigator.vibrate?.(15);
+					this.openEmptyCellContextMenuAt(this.touchLastClientX, this.touchLastClientY);
+				}, TOUCH_LONG_PRESS_MS);
+			},
+			{ passive: false }
+		);
+
+		viewportEl.addEventListener(
+			"touchmove",
+			(event: TouchEvent) => {
+				if (this.touchMode === "pinch" && event.touches.length === 2) {
+					event.preventDefault();
+					const t0 = event.touches[0];
+					const t1 = event.touches[1];
+					const currentDist = getTouchDistance(t0, t1);
+					if (currentDist < 1) {
+						return;
+					}
+					const rect = viewportEl.getBoundingClientRect();
+					const midX = (t0.clientX + t1.clientX) / 2 - rect.left;
+					const midY = (t0.clientY + t1.clientY) / 2 - rect.top;
+					const next = computePinchCamera(
+						this.touchPinchStartDist,
+						currentDist,
+						this.touchPinchStartZoom,
+						this.touchPinchWorldX,
+						this.touchPinchWorldY,
+						midX,
+						midY,
+						MIN_ZOOM,
+						MAX_ZOOM
+					);
+					this.zoom = next.zoom;
+					this.panX = next.panX;
+					this.panY = next.panY;
+					this.updateCameraDom();
+					return;
+				}
+
+				if (event.touches.length !== 1) {
+					return;
+				}
+
+				const touch = event.touches[0];
+				this.touchLastClientX = touch.clientX;
+				this.touchLastClientY = touch.clientY;
+
+				if (this.touchMode === "pending") {
+					const dist = Math.hypot(
+						touch.clientX - this.touchStartClientX,
+						touch.clientY - this.touchStartClientY
+					);
+					if (dist > TOUCH_DRAG_THRESHOLD) {
+						this.clearTouchLongPressTimer();
+						this.touchMode = "pan";
+						this.viewportEl?.addClass("is-panning");
+						this.hideHoverCell();
+						this.hideCellPencil();
+					}
+				}
+
+				if (this.touchMode === "pan") {
+					event.preventDefault();
+					this.panX = this.touchPanOriginX + (touch.clientX - this.touchStartClientX);
+					this.panY = this.touchPanOriginY + (touch.clientY - this.touchStartClientY);
+					this.updateCameraDom();
+					return;
+				}
+
+				if (this.touchMode === "card-drag") {
+					event.preventDefault();
+					if (this.touchDragGhostEl) {
+						this.touchDragGhostEl.style.left = `${touch.clientX}px`;
+						this.touchDragGhostEl.style.top = `${touch.clientY}px`;
+					}
+					this.updateTouchDropHighlight(touch.clientX, touch.clientY, deck);
+				}
+			},
+			{ passive: false }
+		);
+
+		const handleTouchEnd = (event: TouchEvent): void => {
+			this.lastTouchEndTime = Date.now();
+			this.clearTouchLongPressTimer();
+
+			if (this.touchMode === "pinch") {
+				if (event.touches.length === 0) {
+					this.touchMode = "none";
+				}
+				return;
+			}
+
+			if (this.touchMode === "pan") {
+				event.preventDefault();
+				this.viewportEl?.removeClass("is-panning");
+				this.touchMode = "none";
+				return;
+			}
+
+			if (this.touchMode === "card-drag") {
+				event.preventDefault();
+				const payload = this.dragPayload;
+				if (!payload) {
+					throw new Error("Touch card drag ended without an active drag payload");
+				}
+				const targetCardId = this.touchTargetCardId;
+				const dropX = this.touchLastClientX;
+				const dropY = this.touchLastClientY;
+				const movedDist = Math.hypot(
+					dropX - this.touchStartClientX,
+					dropY - this.touchStartClientY
+				);
+				this.cleanupTouchDragVisuals();
+				this.dragPayload = null;
+				this.touchMode = "none";
+				this.touchTargetCardId = null;
+				this.touchTargetSourceTypeKey = null;
+
+				if (event.type === "touchcancel") {
+					return;
+				}
+
+				if (movedDist <= TOUCH_DRAG_THRESHOLD && targetCardId && deck.cards[targetCardId]) {
+					this.openCardContextMenuAt(dropX, dropY, deck.cards[targetCardId]);
+					return;
+				}
+
+				const elements = document.elementsFromPoint(dropX, dropY);
+				if (
+					elements.some(
+						(el) => el.closest(".deck-floating-controls") || el.closest(".deck-popover")
+					)
+				) {
+					return;
+				}
+
+				if (deck.view.groupBy === "layout") {
+					const stackEl = elements.find((el) =>
+						el.matches(".deck-stack[data-row][data-col]")
+					) as HTMLElement | undefined;
+					if (stackEl) {
+						const row = Number(stackEl.dataset.row);
+						const col = Number(stackEl.dataset.col);
+						const rect = stackEl.getBoundingClientRect();
+						const localY = (dropY - rect.top) / this.zoom;
+						const stackStep = this.getStackStep();
+						const count = getCardsInCell(deck, row, col).length;
+						const insertIndex = Math.max(
+							0,
+							Math.min(count, Math.floor(localY / stackStep) + 1)
+						);
+						moveCardsRelative(
+							deck,
+							payload.cardIds,
+							payload.anchorCardId,
+							row,
+							col,
+							insertIndex
+						);
+					} else {
+						const cell = this.screenToCell(dropX, dropY);
+						moveCardsRelative(deck, payload.cardIds, payload.anchorCardId, cell.row, cell.col);
+					}
+					this.selectedCardIds = new Set(payload.cardIds);
+					this.commitChanges();
+					return;
+				}
+
+				const typeColEl = elements.find((el) =>
+					el.matches(".deck-type-column[data-type-key]")
+				) as HTMLElement | undefined;
+				if (!typeColEl || !typeColEl.dataset.typeKey) {
+					return;
+				}
+				const targetLane = buildTypeGroupLanes(deck).find(
+					(lane) => lane.key === typeColEl.dataset.typeKey
+				);
+				if (!targetLane) {
+					return;
+				}
+				for (const cardId of payload.cardIds) {
+					reassignCardTypeForGroupDrop(
+						deck,
+						cardId,
+						payload.sourceTypeKey,
+						targetLane.isUntyped ? null : targetLane.key,
+						targetLane.isUntyped ? null : targetLane.label
+					);
+				}
+				this.commitChanges();
+				return;
+			}
+
+			if (this.touchMode === "pending") {
+				const wasLongPress = this.touchDidLongPress;
+				const wasEmptyCanvas = this.touchStartedOnEmptyCanvas;
+				const hadActiveUi = this.touchEditActiveOnStart;
+				const tapX = this.touchLastClientX;
+				const tapY = this.touchLastClientY;
+				this.touchMode = "none";
+				this.touchDidLongPress = false;
+				this.touchStartedOnEmptyCanvas = false;
+				this.touchTargetCardId = null;
+				this.touchTargetSourceTypeKey = null;
+
+				if (wasLongPress) {
+					event.preventDefault();
+					return;
+				}
+
+				if (event.type === "touchend" && wasEmptyCanvas) {
+					event.preventDefault();
+					if (hadActiveUi) {
+						this.activePopover = null;
+						this.selectedCardIds.clear();
+						this.editingTarget = null;
+						this.editingCellTitle = null;
+						this.render();
+						return;
+					}
+					if (deck.view.groupBy === "layout") {
+						const cell = this.screenToCell(tapX, tapY);
+						this.createEmptyCardAtCell(cell.row, cell.col);
+					}
+				}
+			}
+		};
+
+		viewportEl.addEventListener("touchend", handleTouchEnd, { passive: false });
+		viewportEl.addEventListener("touchcancel", handleTouchEnd, { passive: false });
 	}
 
 	private disconnectResizeObserver(): void {
@@ -806,6 +1377,7 @@ export class DeckView extends TextFileView {
 	private render(): void {
 		this.disconnectResizeObserver();
 		this.hideHoverPreview();
+		this.resetTouchState();
 		this.viewportEl = null;
 		this.rowLinesLayerEl = null;
 		this.worldEl = null;
@@ -914,7 +1486,11 @@ export class DeckView extends TextFileView {
 	}
 
 	private bindViewportInteractions(viewportEl: HTMLElement, deck: DeckData): void {
+		this.bindTouchInteractions(viewportEl, deck);
 		viewportEl.addEventListener("mousedown", (event: MouseEvent) => {
+			if (Date.now() - this.lastTouchEndTime < 500) {
+				return;
+			}
 			const target = event.target as HTMLElement | null;
 			if (!target) {
 				return;
@@ -1689,10 +2265,17 @@ export class DeckView extends TextFileView {
 		cardEl.setAttr("draggable", editingField === null ? "true" : "false");
 
 		cardEl.addEventListener("contextmenu", (event: MouseEvent) => {
+			if (Date.now() - this.lastTouchEndTime < 500 || this.touchMode !== "none") {
+				event.preventDefault();
+				event.stopPropagation();
+				return;
+			}
 			if (this.editingTarget?.cardId === card.id) {
 				return;
 			}
-			this.openCardContextMenu(event, card);
+			event.preventDefault();
+			event.stopPropagation();
+			this.openCardContextMenuAt(event.clientX, event.clientY, card, event);
 		});
 
 		cardEl.addEventListener("dragstart", (event: DragEvent) => {
