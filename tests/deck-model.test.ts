@@ -7,6 +7,7 @@ import {
 	collectDeckTypes,
 	computePinchCamera,
 	computeRowLayoutMetrics,
+	computeViewportWorldRect,
 	createCardInCell,
 	createDefaultDeck,
 	deleteCard,
@@ -23,9 +24,11 @@ import {
 	parseDeckJson,
 	parseTypeLine,
 	reassignCardTypeForGroupDrop,
+	rectsIntersect,
 	serializeDeck,
 	setCellTitle,
 	setTypeColor,
+	shouldKeepMounted,
 	spreadCardsRight,
 	updateCard
 } from "../src/deck-model";
@@ -573,4 +576,36 @@ test("computePinchCamera zooms around anchor, clamps bounds, and validates input
 	assert.throws(() => computePinchCamera(100, 100, 1, 0, 0, 0, 0, 0, 1.6), /Invalid minZoom/);
 	assert.throws(() => computePinchCamera(100, 100, 1, 0, 0, 0, 0, 1, 0), /Invalid maxZoom/);
 	assert.throws(() => computePinchCamera(100, 100, 1, 0, 0, 0, 0, 2, 1), /exceeds maxZoom/);
+});
+
+test("viewport culling helpers compute world rects, apply hysteresis, force-keep, and validate", () => {
+	const rect = computeViewportWorldRect(-100, 50, 2, 800, 600, 100);
+	assert.deepEqual(rect, {
+		left: 0,
+		right: 500,
+		top: -75,
+		bottom: 325
+	});
+
+	assert.equal(rectsIntersect(rect, { left: 450, right: 600, top: 0, bottom: 100 }), true);
+	assert.equal(rectsIntersect(rect, { left: 501, right: 600, top: 0, bottom: 100 }), false);
+
+	const mountRect = { left: 0, right: 100, top: 0, bottom: 100 };
+	const unmountRect = { left: -50, right: 150, top: -50, bottom: 150 };
+
+	const insideMount = { left: 10, right: 20, top: 10, bottom: 20 };
+	const inHysteresisBand = { left: 110, right: 130, top: 10, bottom: 20 };
+	const outsideUnmount = { left: 200, right: 220, top: 10, bottom: 20 };
+
+	assert.equal(shouldKeepMounted(insideMount, mountRect, unmountRect, false, false), true);
+	assert.equal(shouldKeepMounted(inHysteresisBand, mountRect, unmountRect, false, false), false);
+	assert.equal(shouldKeepMounted(inHysteresisBand, mountRect, unmountRect, true, false), true);
+	assert.equal(shouldKeepMounted(outsideUnmount, mountRect, unmountRect, true, false), false);
+	assert.equal(shouldKeepMounted(outsideUnmount, mountRect, unmountRect, false, true), true);
+
+	assert.throws(() => computeViewportWorldRect(Number.NaN, 0, 1, 100, 100, 0), /Invalid pan/);
+	assert.throws(() => computeViewportWorldRect(0, 0, 0, 100, 100, 0), /Invalid zoom/);
+	assert.throws(() => computeViewportWorldRect(0, 0, 1, -1, 100, 0), /Invalid viewportWidth/);
+	assert.throws(() => computeViewportWorldRect(0, 0, 1, 100, -1, 0), /Invalid viewportHeight/);
+	assert.throws(() => computeViewportWorldRect(0, 0, 1, 100, 100, -10), /Invalid overscanScreenPx/);
 });

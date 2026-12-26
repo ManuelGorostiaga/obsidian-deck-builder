@@ -86,3 +86,10 @@ export interface RowLayoutMetrics {
 	worldYToRow: (worldY: number) => number;
 	getVisibleRowRange: (worldTop: number, worldBottom: number) => { startRow: number; endRow: number };
 }
+
+export interface WorldRect {
+	left: number;
+	right: number;
+	top: number;
+	bottom: number;
+}

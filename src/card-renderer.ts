@@ -469,7 +469,9 @@ export function renderDeckCard(
 				attr: {
 					src: resolvedImage.url,
 					alt: card.title || "Card art",
-					draggable: "false"
+					draggable: "false",
+					loading: "lazy",
+					decoding: "async"
 				}
 			});
 			thumbImg.style.objectPosition = `${card.imagePosX}% ${card.imagePosY}%`;
@@ -506,7 +508,9 @@ export function renderDeckCard(
 				attr: {
 					src: resolvedImage.url,
 					alt: card.title || "Card artwork",
-					draggable: "false"
+					draggable: "false",
+					loading: "lazy",
+					decoding: "async"
 				}
 			});
 			artImg.style.objectPosition = `${card.imagePosX}% ${card.imagePosY}%`;

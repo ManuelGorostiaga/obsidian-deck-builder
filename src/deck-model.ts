@@ -8,7 +8,8 @@ import {
 	DeckTypeSummary,
 	RowLayoutMetrics,
 	RowLayoutOptions,
-	TypeGroupLane
+	TypeGroupLane,
+	WorldRect
 } from "./types";
 
 const DASH_ONLY_PATTERN = /^[-–—]+$/;
@@ -1016,4 +1017,53 @@ export function computePinchCamera(
 		panX: currentMidX - worldAnchorX * zoom,
 		panY: currentMidY - worldAnchorY * zoom
 	};
+}
+
+export function computeViewportWorldRect(
+	panX: number,
+	panY: number,
+	zoom: number,
+	viewportWidth: number,
+	viewportHeight: number,
+	overscanScreenPx: number
+): WorldRect {
+	if (!Number.isFinite(panX) || !Number.isFinite(panY)) {
+		throw new Error(`Invalid pan coordinates for viewport rect: (${String(panX)}, ${String(panY)})`);
+	}
+	if (!Number.isFinite(zoom) || zoom <= 0) {
+		throw new Error(`Invalid zoom for viewport rect: ${String(zoom)}`);
+	}
+	if (!Number.isFinite(viewportWidth) || viewportWidth < 0) {
+		throw new Error(`Invalid viewportWidth for viewport rect: ${String(viewportWidth)}`);
+	}
+	if (!Number.isFinite(viewportHeight) || viewportHeight < 0) {
+		throw new Error(`Invalid viewportHeight for viewport rect: ${String(viewportHeight)}`);
+	}
+	if (!Number.isFinite(overscanScreenPx) || overscanScreenPx < 0) {
+		throw new Error(`Invalid overscanScreenPx for viewport rect: ${String(overscanScreenPx)}`);
+	}
+
+	return {
+		left: (-overscanScreenPx - panX) / zoom,
+		right: (viewportWidth + overscanScreenPx - panX) / zoom,
+		top: (-overscanScreenPx - panY) / zoom,
+		bottom: (viewportHeight + overscanScreenPx - panY) / zoom
+	};
+}
+
+export function rectsIntersect(a: WorldRect, b: WorldRect): boolean {
+	return a.left <= b.right && a.right >= b.left && a.top <= b.bottom && a.bottom >= b.top;
+}
+
+export function shouldKeepMounted(
+	itemRect: WorldRect,
+	mountRect: WorldRect,
+	unmountRect: WorldRect,
+	isCurrentlyMounted: boolean,
+	forceKeep: boolean
+): boolean {
+	if (forceKeep) {
+		return true;
+	}
+	return rectsIntersect(itemRect, isCurrentlyMounted ? unmountRect : mountRect);
 }

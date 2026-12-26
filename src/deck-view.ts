@@ -8,6 +8,7 @@ import {
 	collectDeckTypes,
 	computePinchCamera,
 	computeRowLayoutMetrics,
+	computeViewportWorldRect,
 	createCardInCell,
 	deleteCard,
 	duplicateCard,
@@ -23,6 +24,7 @@ import {
 	serializeDeck,
 	setCellTitle,
 	setTypeColor,
+	shouldKeepMounted,
 	spreadCardsRight,
 	updateCard
 } from "./deck-model";
@@ -44,7 +46,8 @@ import {
 	DeckGroupMode,
 	RowLayoutMetrics,
 	TypeGroupLane,
-	TypeGroupMatchMode
+	TypeGroupMatchMode,
+	WorldRect
 } from "./types";
 
 type ActivePopover = "view" | "types" | null;
@@ -64,6 +67,18 @@ interface DragCardPayload {
 	cardIds: string[];
 	anchorCardId: string;
 	sourceTypeKey: string | null;
+}
+
+interface RenderedLayoutCell {
+	titleSlotEl: HTMLElement | null;
+	stackEl: HTMLElement | null;
+	cards: Map<string, HTMLElement>;
+}
+
+interface RenderedTypeColumn {
+	colEl: HTMLElement;
+	stackEl: HTMLElement;
+	cards: Map<string, HTMLElement>;
 }
 
 const CARD_WIDTH = 220;
@@ -86,6 +101,8 @@ const GRID_CROSS_HALF = 5;
 const TOUCH_LONG_PRESS_MS = 380;
 const TOUCH_DRAG_THRESHOLD = 8;
 const TOUCH_SIDEBAR_EDGE_PX = 24;
+const CULL_MOUNT_OVERSCAN_PX = 180;
+const CULL_UNMOUNT_OVERSCAN_PX = 320;
 
 export class DeckView extends TextFileView {
 	private deck: DeckData | null = null;
@@ -99,6 +116,10 @@ export class DeckView extends TextFileView {
 	private dragPayload: DragCardPayload | null = null;
 	private hoverPreviewEl: HTMLElement | null = null;
 	private history = new DeckHistory(100);
+	private cachedLayoutGroups: CellGroup[] = [];
+	private cachedTypeLanes: TypeGroupLane[] = [];
+	private renderedLayoutCells: Map<string, RenderedLayoutCell> = new Map();
+	private renderedTypeColumns: Map<string, RenderedTypeColumn> = new Map();
 
 	private panX = 32;
 	private panY = 32;
@@ -389,6 +410,8 @@ export class DeckView extends TextFileView {
 		this.disconnectResizeObserver();
 		this.hideHoverPreview();
 		this.resetTouchState();
+		this.unloadImagesInContainer(this.contentEl);
+		this.clearRenderedCanvasCaches();
 	}
 
 	getViewData(): string {
@@ -427,6 +450,8 @@ export class DeckView extends TextFileView {
 		this.disconnectResizeObserver();
 		this.hideHoverPreview();
 		this.resetTouchState();
+		this.unloadImagesInContainer(this.contentEl);
+		this.clearRenderedCanvasCaches();
 		this.deck = null;
 		this.history.reset(null);
 		this.loadError = null;
@@ -1304,6 +1329,79 @@ export class DeckView extends TextFileView {
 		);
 		this.worldEl.style.transform = `translate(${this.panX}px, ${this.panY}px) scale(${this.zoom})`;
 		this.renderRowLines();
+		this.syncVisibleCanvas();
+	}
+
+	private unloadImagesInContainer(container: HTMLElement): void {
+		container.querySelectorAll<HTMLImageElement>("img").forEach((img) => {
+			img.removeAttribute("src");
+		});
+	}
+
+	private unmountElementWithImages(el: HTMLElement): void {
+		this.unloadImagesInContainer(el);
+		el.remove();
+	}
+
+	private clearRenderedCanvasCaches(): void {
+		this.renderedLayoutCells.clear();
+		this.renderedTypeColumns.clear();
+		this.cachedLayoutGroups = [];
+		this.cachedTypeLanes = [];
+	}
+
+	private isCardForceKept(cardId: string): boolean {
+		return (
+			this.editingTarget?.cardId === cardId ||
+			(this.dragPayload !== null && this.dragPayload.cardIds.includes(cardId))
+		);
+	}
+
+	private isCellForceKept(group: CellGroup): boolean {
+		return (
+			this.isEditingTitleAt(group.row, group.col) ||
+			group.cards.some((card) => this.isCardForceKept(card.id))
+		);
+	}
+
+	private getViewportCullRects(): { mountRect: WorldRect; unmountRect: WorldRect } {
+		if (!this.viewportEl) {
+			throw new Error("Canvas viewport is not mounted");
+		}
+		const viewportWidth =
+			this.viewportEl.clientWidth > 0 ? this.viewportEl.clientWidth : window.innerWidth;
+		const viewportHeight =
+			this.viewportEl.clientHeight > 0 ? this.viewportEl.clientHeight : window.innerHeight;
+		return {
+			mountRect: computeViewportWorldRect(
+				this.panX,
+				this.panY,
+				this.zoom,
+				viewportWidth,
+				viewportHeight,
+				CULL_MOUNT_OVERSCAN_PX
+			),
+			unmountRect: computeViewportWorldRect(
+				this.panX,
+				this.panY,
+				this.zoom,
+				viewportWidth,
+				viewportHeight,
+				CULL_UNMOUNT_OVERSCAN_PX
+			)
+		};
+	}
+
+	private syncVisibleCanvas(): void {
+		if (!this.worldEl || !this.deck || !this.file || !this.viewportEl) {
+			return;
+		}
+		const { mountRect, unmountRect } = this.getViewportCullRects();
+		if (this.deck.view.groupBy === "layout") {
+			this.syncVisibleLayoutGroups(this.worldEl, this.deck, this.file, mountRect, unmountRect);
+		} else {
+			this.syncVisibleTypeLanes(this.worldEl, this.deck, this.file, mountRect, unmountRect);
+		}
 	}
 
 	private renderRowLines(): void {
@@ -1428,6 +1526,8 @@ export class DeckView extends TextFileView {
 		this.disconnectResizeObserver();
 		this.hideHoverPreview();
 		this.resetTouchState();
+		this.unloadImagesInContainer(this.contentEl);
+		this.clearRenderedCanvasCaches();
 		this.viewportEl = null;
 		this.rowLinesLayerEl = null;
 		this.worldEl = null;
@@ -1522,9 +1622,21 @@ export class DeckView extends TextFileView {
 		this.renderFloatingControls(viewportEl, deck);
 
 		if (deck.view.groupBy === "layout") {
-			this.renderLayoutGroups(worldEl, deck, deckFile);
+			this.cachedLayoutGroups = getCellGroups(deck);
+			this.cachedTypeLanes = [];
+			if (this.editingCellTitle !== null) {
+				const editRow = this.editingCellTitle.row;
+				const editCol = this.editingCellTitle.col;
+				const matchedGroup = this.cachedLayoutGroups.some(
+					(group) => group.row === editRow && group.col === editCol
+				);
+				if (!matchedGroup) {
+					this.renderCellTitleSlot(worldEl, deck, editRow, editCol, "");
+				}
+			}
 		} else {
-			this.renderTypeGroupedCanvas(worldEl, deck, deckFile);
+			this.cachedTypeLanes = buildTypeGroupLanes(deck);
+			this.cachedLayoutGroups = [];
 		}
 
 		this.updateCameraDom();
@@ -1926,7 +2038,7 @@ export class DeckView extends TextFileView {
 		row: number,
 		col: number,
 		title: string
-	): void {
+	): HTMLElement {
 		const rowMetrics = this.requireRowMetrics();
 		const isEditing = this.isEditingTitleAt(row, col);
 		const slotEl = worldEl.createDiv({
@@ -1990,7 +2102,7 @@ export class DeckView extends TextFileView {
 				const len = input.value.length;
 				input.setSelectionRange(len, len);
 			}, 0);
-			return;
+			return slotEl;
 		}
 
 		const labelEl = slotEl.createDiv({
@@ -2006,64 +2118,125 @@ export class DeckView extends TextFileView {
 			this.hideCellPencil();
 			this.render();
 		});
+		return slotEl;
 	}
 
-	private renderLayoutGroups(
+	private syncVisibleLayoutGroups(
 		worldEl: HTMLElement,
 		deck: DeckData,
-		deckFile: TFile
+		deckFile: TFile,
+		mountRect: WorldRect,
+		unmountRect: WorldRect
 	): void {
-		const groups = getCellGroups(deck);
 		const rowMetrics = this.requireRowMetrics();
 		const padY = this.getCellPadY();
 		const cardH = this.getCardHeight();
 		const stackStep = this.getStackStep();
 
-		let editingRendered = false;
+		for (const group of this.cachedLayoutGroups) {
+			const cellLeft = group.col * CELL_W + CELL_PAD_X;
+			const cellRight = cellLeft + CARD_WIDTH;
+			const rowTop = rowMetrics.getRowTop(group.row);
+			const cellRect: WorldRect = {
+				left: cellLeft,
+				right: cellRight,
+				top: rowTop,
+				bottom: rowTop + rowMetrics.getRowHeight(group.row)
+			};
 
-		for (const group of groups) {
-			const isEditing = this.isEditingTitleAt(group.row, group.col);
-			if (isEditing) {
-				editingRendered = true;
-			}
-			const hasTitle = group.title.length > 0 || isEditing;
-			if (hasTitle) {
-				this.renderCellTitleSlot(worldEl, deck, group.row, group.col, group.title);
-			}
+			const existing = this.renderedLayoutCells.get(group.key);
+			const keepCell = shouldKeepMounted(
+				cellRect,
+				mountRect,
+				unmountRect,
+				existing !== undefined,
+				this.isCellForceKept(group)
+			);
 
-			if (group.cards.length === 0) {
+			if (!keepCell) {
+				if (existing) {
+					if (existing.titleSlotEl) {
+						this.unmountElementWithImages(existing.titleSlotEl);
+					}
+					if (existing.stackEl) {
+						this.unmountElementWithImages(existing.stackEl);
+					}
+					this.renderedLayoutCells.delete(group.key);
+				}
 				continue;
 			}
 
-			const stackEl = worldEl.createDiv({
-				cls: "deck-stack",
-				attr: {
-					"data-row": String(group.row),
-					"data-col": String(group.col)
+			const hasTitle = group.title.length > 0 || this.isEditingTitleAt(group.row, group.col);
+			const stackTop = rowTop + padY + (hasTitle ? CELL_TITLE_OFFSET : 0);
+
+			let entry = existing;
+			if (!entry) {
+				const titleSlotEl = hasTitle
+					? this.renderCellTitleSlot(worldEl, deck, group.row, group.col, group.title)
+					: null;
+
+				let stackEl: HTMLElement | null = null;
+				if (group.cards.length > 0) {
+					stackEl = worldEl.createDiv({
+						cls: "deck-stack",
+						attr: {
+							"data-row": String(group.row),
+							"data-col": String(group.col)
+						}
+					});
+					stackEl.style.left = `${cellLeft}px`;
+					stackEl.style.top = `${stackTop}px`;
+					stackEl.style.width = `${CARD_WIDTH}px`;
+					stackEl.style.height = `${cardH + (group.cards.length - 1) * stackStep}px`;
+					this.bindStackDropTarget(stackEl, deck, group, stackStep);
 				}
-			});
-			stackEl.style.left = `${group.col * CELL_W + CELL_PAD_X}px`;
-			stackEl.style.top = `${rowMetrics.getRowTop(group.row) + padY + (hasTitle ? CELL_TITLE_OFFSET : 0)}px`;
-			stackEl.style.width = `${CARD_WIDTH}px`;
-			stackEl.style.height = `${cardH + (group.cards.length - 1) * stackStep}px`;
 
-			group.cards.forEach((card, index) => {
-				const cardEl = this.renderBoardCard(stackEl, deck, deckFile, card, null);
-				cardEl.style.top = `${index * stackStep}px`;
-				cardEl.style.zIndex = String(index + 1);
-			});
+				entry = {
+					titleSlotEl,
+					stackEl,
+					cards: new Map()
+				};
+				this.renderedLayoutCells.set(group.key, entry);
+			}
 
-			this.bindStackDropTarget(stackEl, deck, group, stackStep);
-		}
+			if (!entry.stackEl) {
+				continue;
+			}
 
-		if (this.editingCellTitle !== null && !editingRendered) {
-			this.renderCellTitleSlot(
-				worldEl,
-				deck,
-				this.editingCellTitle.row,
-				this.editingCellTitle.col,
-				""
-			);
+			const stackEl = entry.stackEl;
+			const dragSet = this.dragPayload ? new Set(this.dragPayload.cardIds) : null;
+			for (let index = 0; index < group.cards.length; index += 1) {
+				const card = group.cards[index];
+				const cardTop = stackTop + index * stackStep;
+				const cardRect: WorldRect = {
+					left: cellLeft,
+					right: cellRight,
+					top: cardTop,
+					bottom: cardTop + cardH
+				};
+				const isMounted = entry.cards.has(card.id);
+				const keepCard = shouldKeepMounted(
+					cardRect,
+					mountRect,
+					unmountRect,
+					isMounted,
+					this.isCardForceKept(card.id)
+				);
+
+				if (keepCard && !isMounted) {
+					const cardEl = this.renderBoardCard(stackEl, deck, deckFile, card, null);
+					cardEl.style.top = `${index * stackStep}px`;
+					cardEl.style.zIndex = String(index + 1);
+					if (dragSet?.has(card.id)) {
+						cardEl.addClass("is-dragging");
+					}
+					entry.cards.set(card.id, cardEl);
+				} else if (!keepCard && isMounted) {
+					const mountedEl = entry.cards.get(card.id) as HTMLElement;
+					this.unmountElementWithImages(mountedEl);
+					entry.cards.delete(card.id);
+				}
+			}
 		}
 	}
 
@@ -2111,31 +2284,100 @@ export class DeckView extends TextFileView {
 		});
 	}
 
-	private renderTypeGroupedCanvas(
-		worldEl: HTMLElement,
-		deck: DeckData,
-		deckFile: TFile
-	): void {
-		const typeLanes = buildTypeGroupLanes(deck);
-		const padY = this.getCellPadY();
-		const cardH = this.getCardHeight();
-		const stackStep = this.getStackStep();
-
-		typeLanes.forEach((groupLane, colIndex) => {
-			this.renderTypeGroupColumn(worldEl, deck, deckFile, groupLane, colIndex, padY, cardH, stackStep);
-		});
-	}
-
-	private renderTypeGroupColumn(
+	private syncVisibleTypeLanes(
 		worldEl: HTMLElement,
 		deck: DeckData,
 		deckFile: TFile,
+		mountRect: WorldRect,
+		unmountRect: WorldRect
+	): void {
+		const padY = this.getCellPadY();
+		const cardH = this.getCardHeight();
+		const stackStep = this.getStackStep();
+		const dragSet = this.dragPayload ? new Set(this.dragPayload.cardIds) : null;
+
+		for (let colIndex = 0; colIndex < this.cachedTypeLanes.length; colIndex += 1) {
+			const groupLane = this.cachedTypeLanes[colIndex];
+			const colLeft = colIndex * CELL_W + CELL_PAD_X;
+			const colRight = colLeft + CARD_WIDTH;
+			const stackHeight =
+				groupLane.cardIds.length > 0
+					? cardH + (groupLane.cardIds.length - 1) * stackStep
+					: cardH;
+			const colRect: WorldRect = {
+				left: colLeft,
+				right: colRight,
+				top: padY,
+				bottom: padY + TYPE_HEADER_HEIGHT + stackHeight
+			};
+			const existing = this.renderedTypeColumns.get(groupLane.key);
+			const colForceKeep = groupLane.cardIds.some((id) => this.isCardForceKept(id));
+			const keepCol = shouldKeepMounted(
+				colRect,
+				mountRect,
+				unmountRect,
+				existing !== undefined,
+				colForceKeep
+			);
+
+			if (!keepCol) {
+				if (existing) {
+					this.unmountElementWithImages(existing.colEl);
+					this.renderedTypeColumns.delete(groupLane.key);
+				}
+				continue;
+			}
+
+			let entry = existing;
+			if (!entry) {
+				entry = this.createTypeGroupColumnShell(worldEl, deck, groupLane, colIndex, padY, stackHeight);
+				this.renderedTypeColumns.set(groupLane.key, entry);
+			}
+
+			for (let index = 0; index < groupLane.cardIds.length; index += 1) {
+				const cardId = groupLane.cardIds[index];
+				const cardTop = padY + TYPE_HEADER_HEIGHT + index * stackStep;
+				const cardRect: WorldRect = {
+					left: colLeft,
+					right: colRight,
+					top: cardTop,
+					bottom: cardTop + cardH
+				};
+				const isMounted = entry.cards.has(cardId);
+				const keepCard = shouldKeepMounted(
+					cardRect,
+					mountRect,
+					unmountRect,
+					isMounted,
+					this.isCardForceKept(cardId)
+				);
+
+				if (keepCard && !isMounted) {
+					const card = findCard(deck, cardId);
+					const cardEl = this.renderBoardCard(entry.stackEl, deck, deckFile, card, groupLane.key);
+					cardEl.style.top = `${index * stackStep}px`;
+					cardEl.style.zIndex = String(index + 1);
+					if (dragSet?.has(cardId)) {
+						cardEl.addClass("is-dragging");
+					}
+					entry.cards.set(cardId, cardEl);
+				} else if (!keepCard && isMounted) {
+					const mountedEl = entry.cards.get(cardId) as HTMLElement;
+					this.unmountElementWithImages(mountedEl);
+					entry.cards.delete(cardId);
+				}
+			}
+		}
+	}
+
+	private createTypeGroupColumnShell(
+		worldEl: HTMLElement,
+		deck: DeckData,
 		groupLane: TypeGroupLane,
 		colIndex: number,
 		padY: number,
-		cardH: number,
-		stackStep: number
-	): void {
+		stackHeight: number
+	): RenderedTypeColumn {
 		const colEl = worldEl.createDiv({
 			cls: "deck-type-column",
 			attr: { "data-type-key": groupLane.key }
@@ -2166,15 +2408,8 @@ export class DeckView extends TextFileView {
 
 		const stackEl = colEl.createDiv({ cls: "deck-type-stack" });
 		stackEl.style.width = `${CARD_WIDTH}px`;
-		stackEl.style.height = `${groupLane.cardIds.length > 0 ? cardH + (groupLane.cardIds.length - 1) * stackStep : cardH}px`;
-		colEl.style.height = `${TYPE_HEADER_HEIGHT + parseFloat(stackEl.style.height)}px`;
-
-		groupLane.cardIds.forEach((cardId, index) => {
-			const card = findCard(deck, cardId);
-			const cardEl = this.renderBoardCard(stackEl, deck, deckFile, card, groupLane.key);
-			cardEl.style.top = `${index * stackStep}px`;
-			cardEl.style.zIndex = String(index + 1);
-		});
+		stackEl.style.height = `${stackHeight}px`;
+		colEl.style.height = `${TYPE_HEADER_HEIGHT + stackHeight}px`;
 
 		colEl.addEventListener("dragover", (event: DragEvent) => {
 			if (this.dragPayload === null) {
@@ -2212,6 +2447,12 @@ export class DeckView extends TextFileView {
 			}
 			this.commitChanges();
 		});
+
+		return {
+			colEl,
+			stackEl,
+			cards: new Map()
+		};
 	}
 
 	private renderBoardCard(
