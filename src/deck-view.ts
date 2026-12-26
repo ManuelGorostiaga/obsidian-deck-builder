@@ -85,6 +85,7 @@ const PAN_DRAG_THRESHOLD = 5;
 const GRID_CROSS_HALF = 5;
 const TOUCH_LONG_PRESS_MS = 380;
 const TOUCH_DRAG_THRESHOLD = 8;
+const TOUCH_SIDEBAR_EDGE_PX = 24;
 
 export class DeckView extends TextFileView {
 	private deck: DeckData | null = null;
@@ -136,6 +137,7 @@ export class DeckView extends TextFileView {
 	private touchEditActiveOnStart = false;
 	private touchStartedOnEmptyCanvas = false;
 	private touchDragGhostEl: HTMLElement | null = null;
+	private touchPassThroughToHost = false;
 	private lastTouchEndTime = 0;
 
 	private viewportEl: HTMLElement | null = null;
@@ -718,8 +720,13 @@ export class DeckView extends TextFileView {
 		this.touchDidLongPress = false;
 		this.touchEditActiveOnStart = false;
 		this.touchStartedOnEmptyCanvas = false;
+		this.touchPassThroughToHost = false;
 		this.dragPayload = null;
 		this.viewportEl?.removeClass("is-panning");
+	}
+
+	private isTouchAtScreenEdge(clientX: number): boolean {
+		return clientX <= TOUCH_SIDEBAR_EDGE_PX || clientX >= window.innerWidth - TOUCH_SIDEBAR_EDGE_PX;
 	}
 
 	private showTouchDragGhost(clientX: number, clientY: number, label: string, count: number): void {
@@ -772,9 +779,39 @@ export class DeckView extends TextFileView {
 			return Math.hypot(t1.clientX - t0.clientX, t1.clientY - t0.clientY);
 		};
 
+		viewportEl.addEventListener("pointerdown", (event: PointerEvent) => {
+			if (event.pointerType !== "touch") {
+				return;
+			}
+			if (!this.isTouchAtScreenEdge(event.clientX)) {
+				event.stopPropagation();
+			}
+		});
+
+		const stopTouchPointerPropagation = (event: PointerEvent): void => {
+			if (event.pointerType !== "touch") {
+				return;
+			}
+			if (!this.touchPassThroughToHost) {
+				event.stopPropagation();
+			}
+		};
+		viewportEl.addEventListener("pointermove", stopTouchPointerPropagation);
+		viewportEl.addEventListener("pointerup", stopTouchPointerPropagation);
+		viewportEl.addEventListener("pointercancel", stopTouchPointerPropagation);
+
 		viewportEl.addEventListener(
 			"touchstart",
 			(event: TouchEvent) => {
+				if (event.touches.length === 1 && this.isTouchAtScreenEdge(event.touches[0].clientX)) {
+					this.touchPassThroughToHost = true;
+					this.clearTouchLongPressTimer();
+					this.touchMode = "none";
+					return;
+				}
+				this.touchPassThroughToHost = false;
+				event.stopPropagation();
+
 				const target = event.target as HTMLElement | null;
 				if (!target) {
 					return;
@@ -939,6 +976,11 @@ export class DeckView extends TextFileView {
 		viewportEl.addEventListener(
 			"touchmove",
 			(event: TouchEvent) => {
+				if (this.touchPassThroughToHost) {
+					return;
+				}
+				event.stopPropagation();
+
 				if (this.touchMode === "pinch" && event.touches.length === 2) {
 					event.preventDefault();
 					const t0 = event.touches[0];
@@ -1011,6 +1053,14 @@ export class DeckView extends TextFileView {
 		);
 
 		const handleTouchEnd = (event: TouchEvent): void => {
+			if (this.touchPassThroughToHost) {
+				if (event.touches.length === 0) {
+					this.touchPassThroughToHost = false;
+				}
+				return;
+			}
+			event.stopPropagation();
+
 			this.lastTouchEndTime = Date.now();
 			this.clearTouchLongPressTimer();
 

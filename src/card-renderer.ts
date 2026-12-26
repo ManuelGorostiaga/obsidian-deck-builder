@@ -601,6 +601,7 @@ export function renderDeckCard(
 								return;
 							}
 							moveEvent.preventDefault();
+							moveEvent.stopPropagation();
 							const moveTouch = moveEvent.touches[0];
 							const dx = moveTouch.clientX - startX;
 							const dy = moveTouch.clientY - startY;
@@ -611,17 +612,18 @@ export function renderDeckCard(
 							artImg.style.objectPosition = `${currentPosX}% ${currentPosY}%`;
 						};
 
-						const handleTouchEnd = (): void => {
-							document.removeEventListener("touchmove", handleTouchMove);
-							document.removeEventListener("touchend", handleTouchEnd);
-							document.removeEventListener("touchcancel", handleTouchEnd);
+						const handleTouchEnd = (endEvent: TouchEvent): void => {
+							endEvent.stopPropagation();
+							artBox.removeEventListener("touchmove", handleTouchMove);
+							artBox.removeEventListener("touchend", handleTouchEnd);
+							artBox.removeEventListener("touchcancel", handleTouchEnd);
 							artBox.removeClass("is-dragging-image");
 							options.onUpdateImagePosition?.(card.id, currentPosX, currentPosY);
 						};
 
-						document.addEventListener("touchmove", handleTouchMove, { passive: false });
-						document.addEventListener("touchend", handleTouchEnd);
-						document.addEventListener("touchcancel", handleTouchEnd);
+						artBox.addEventListener("touchmove", handleTouchMove, { passive: false });
+						artBox.addEventListener("touchend", handleTouchEnd);
+						artBox.addEventListener("touchcancel", handleTouchEnd);
 					},
 					{ passive: false }
 				);
